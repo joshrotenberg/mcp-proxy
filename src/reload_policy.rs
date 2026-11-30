@@ -860,4 +860,220 @@ mod tests {
         policy.stopped();
         assert!(!policy.status().watcher_active);
     }
+
+    fn reasons_of(policy: &ReloadPolicy, value: Value) -> Vec<(String, String)> {
+        policy
+            .reasons(&typed(value))
+            .into_iter()
+            .map(|reason| (reason.code.to_string(), reason.path))
+            .collect()
+    }
+    fn pair(code: &str, path: &str) -> (String, String) {
+        (code.to_string(), path.to_string())
+    }
+
+    #[test]
+    fn digests_match_sha256sum_and_are_absent_without_a_file() {
+        assert_eq!(
+            digest(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(ReloadPolicy::new(&config()).status().startup_digest, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.toml");
+        let text = "[proxy]\nname='digest'\n[proxy.listen]\n[[backends]]\nname='api'\ntransport='http'\nurl='http://localhost:9000'\n";
+        std::fs::write(&path, text).unwrap();
+        let policy = ReloadPolicy::new(&ProxyConfig::load(&path).unwrap());
+        let status = policy.status();
+        let expected = Some(digest(text.as_bytes()));
+        assert_eq!(status.startup_digest, expected);
+        assert_eq!(status.desired_digest, expected);
+        assert_eq!(status.applied_digest, expected);
+        assert!(status.applied_at.is_some());
+
+        // An admitted revision becomes applied only once nothing failed.
+        policy.record_admitted(Some("next".into()));
+        policy.record_revisions(1, 0, vec!["api".into()]);
+        assert_eq!(policy.status().applied_digest, expected);
+        policy.record_revisions(1, 1, Vec::new());
+        assert_eq!(policy.status().applied_digest.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn restart_reasons_name_paths_never_values() {
+        let plain = config();
+        let base = serde_json::to_value(&plain).unwrap();
+        let policy = ReloadPolicy::new(&plain);
+
+        let mut value = base.clone();
+        value["proxy"]["name"] = json!("sentinel-name");
+        value["auth"] = json!({"type":"bearer","tokens":["sentinel-token"]});
+        assert_eq!(
+            reasons_of(&policy, value.clone()),
+            vec![
+                pair("global_changed", "auth"),
+                pair("global_changed", "proxy.name"),
+            ]
+        );
+        let text = serde_json::to_string(&policy.reasons(&typed(value))).unwrap();
+        assert!(!text.contains("sentinel"));
+
+        // A new or changed plain backend that sets policy fields.
+        let mut value = base.clone();
+        let mut new = value["backends"][0].clone();
+        new["name"] = json!("new");
+        new["cache"] = json!({"tool_ttl_seconds": 1});
+        value["backends"].as_array_mut().unwrap().push(new);
+        assert_eq!(
+            reasons_of(&policy, value),
+            vec![pair("backend_policy_added", "backends.new.cache")]
+        );
+
+        // A policy-bearing startup backend: edits name the policy field,
+        // connection edits and removal name the backend.
+        let mut protected = base.clone();
+        protected["backends"][0]["retry"] = json!({"max_retries": 1});
+        let policy = ReloadPolicy::new(&typed(protected.clone()));
+        let mut edited = protected.clone();
+        edited["backends"][0]["retry"] = json!({"max_retries": 2});
+        assert_eq!(
+            reasons_of(&policy, edited),
+            vec![pair("policy_backend_changed", "backends.api.retry")]
+        );
+        let mut moved = protected.clone();
+        moved["backends"][0]["url"] = json!("http://sentinel-host:1");
+        assert_eq!(
+            reasons_of(&policy, moved),
+            vec![pair("policy_backend_changed", "backends.api")]
+        );
+        let mut removed = protected;
+        removed["backends"] = json!([]);
+        assert_eq!(
+            reasons_of(&policy, removed),
+            vec![pair("policy_backend_changed", "backends.api")]
+        );
+
+        // A plain backend that startup routing targets.
+        let mut routed = base;
+        let mut route = routed["backends"][0].clone();
+        route["name"] = json!("route");
+        route["failover_for"] = json!("api");
+        routed["backends"].as_array_mut().unwrap().push(route);
+        let policy = ReloadPolicy::new(&typed(routed.clone()));
+        let mut moved = routed;
+        moved["backends"][0]["url"] = json!("http://localhost:9001");
+        assert_eq!(
+            reasons_of(&policy, moved),
+            vec![pair("referenced_backend_changed", "backends.api")]
+        );
+        let error = policy.check_backend_change("api").unwrap_err();
+        assert_eq!(
+            restart_reasons(&error),
+            vec![RestartReason::new(
+                "referenced_backend_changed",
+                "backends.api"
+            )]
+        );
+        assert!(error.to_string().contains("Restart required"));
+    }
+
+    #[test]
+    fn changes_compare_with_the_live_backend_set() {
+        let plain = config();
+        let policy = ReloadPolicy::new(&plain);
+        let managed = policy
+            .prepare_http_backend("managed", "http://localhost:9100", Some("sentinel"))
+            .unwrap();
+        policy.backend_active(&managed, BackendSource::Admin);
+
+        let mut value = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            policy.changes(&typed(value.clone())),
+            BackendChanges {
+                unchanged: vec!["api".into()],
+                ..Default::default()
+            }
+        );
+        let mut added = value["backends"][0].clone();
+        added["name"] = json!("added");
+        value["backends"][0]["url"] = json!("http://localhost:9001");
+        value["backends"].as_array_mut().unwrap().push(added);
+        assert_eq!(
+            policy.changes(&typed(value.clone())),
+            BackendChanges {
+                added: vec!["added".into()],
+                replaced: vec!["api".into()],
+                ..Default::default()
+            }
+        );
+        // Admin backends are outside the file; startup and file ones are not.
+        value["backends"] = json!([]);
+        assert_eq!(
+            policy.changes(&typed(value)).removed,
+            vec!["api".to_string()]
+        );
+        policy.backend_removed("api");
+        assert_eq!(policy.changes(&plain).added, vec!["api".to_string()]);
+    }
+
+    #[test]
+    fn live_backends_track_source_failures_and_never_expose_connections() {
+        let mut plain = config();
+        plain.backends[0].bearer_token = Some("sentinel-token".into());
+        plain.backends[0]
+            .headers
+            .insert("X-Key".into(), "sentinel-header".into());
+        let policy = ReloadPolicy::new(&plain);
+        let file: BackendConfig = serde_json::from_value(json!({
+            "name": "file", "transport": "http", "url": "http://sentinel-url:1"
+        }))
+        .unwrap();
+        let update = PendingUpdate {
+            error: FailureClass::Initialize,
+            attempts: 2,
+            next_retry_at: Utc::now(),
+        };
+
+        // A new backend that never applied is missing; a failed replacement
+        // keeps the previous backend active.
+        policy.backend_failed(&file, update.clone());
+        policy.backend_failed(&plain.backends[0], update);
+        let view = serde_json::to_value(policy.effective()).unwrap();
+        let backends = view["backends"].as_array().unwrap();
+        assert_eq!(backends[0]["name"], "api");
+        assert_eq!(backends[0]["source"], "startup");
+        assert_eq!(backends[0]["state"], "active");
+        assert_eq!(backends[0]["restart_to_change"], false);
+        assert_eq!(backends[0]["pending_update"]["error"], "initialize");
+        assert_eq!(backends[0]["pending_update"]["attempts"], 2);
+        assert_eq!(backends[1]["name"], "file");
+        assert_eq!(backends[1]["state"], "missing");
+        assert_eq!(view["policy"]["proxy"]["name"], "admission");
+        assert!(!view.to_string().contains("sentinel"));
+
+        policy.backend_active(&file, BackendSource::File);
+        let file_view = &policy.live_backends()[1];
+        assert_eq!(file_view.source, BackendSource::File);
+        assert!(file_view.pending_update.is_none());
+
+        // Dropping a never-applied backend from the file drops its entry.
+        let other: BackendConfig = serde_json::from_value(json!({
+            "name": "other", "transport": "http", "url": "http://localhost:1"
+        }))
+        .unwrap();
+        policy.backend_failed(
+            &other,
+            PendingUpdate {
+                error: FailureClass::Spawn,
+                attempts: 1,
+                next_retry_at: Utc::now(),
+            },
+        );
+        policy.retain_desired(&HashMap::from([("api".to_string(), String::new())]));
+        let names: Vec<_> = policy.live_backends().into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["api", "file"]);
+        // The file still declares api, so its pending update stays.
+        assert!(policy.live_backends()[0].pending_update.is_some());
+    }
 }

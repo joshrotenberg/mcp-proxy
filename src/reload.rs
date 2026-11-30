@@ -708,4 +708,37 @@ mod tests {
     // difference for add/remove/replace) is tested above via the extracted
     // config_fingerprint function and HashMap operations that mirror the
     // watch_loop implementation.
+
+    #[tokio::test]
+    async fn apply_failures_are_classified_by_stage() {
+        let router = tower_mcp::McpRouter::new();
+        let proxy = McpProxy::builder("classes", "1")
+            .backend("fixture", tower_mcp::client::ChannelTransport::new(router))
+            .await
+            .build_strict()
+            .await
+            .unwrap();
+        let connections = crate::lifecycle::Connections::new();
+        let class = |result: Result<(), (FailureClass, anyhow::Error)>| result.unwrap_err().0;
+
+        let mut missing_url = http_backend("missing", "http://localhost:1");
+        missing_url.url = None;
+        assert_eq!(
+            class(apply_backend(&proxy, &missing_url, &connections).await),
+            FailureClass::Config
+        );
+        let mut missing_command: BackendConfig =
+            toml::from_str("name = \"cmd\"\ntransport = \"stdio\"\ncommand = \"x\"").unwrap();
+        missing_command.command = Some("/nonexistent/mcp-proxy-test-command".into());
+        assert_eq!(
+            class(apply_backend(&proxy, &missing_command, &connections).await),
+            FailureClass::Spawn
+        );
+        // Nothing listens on port 1: HTTP connects during initialization.
+        let unreachable = http_backend("unreachable", "http://127.0.0.1:1/");
+        assert_eq!(
+            class(apply_backend(&proxy, &unreachable, &connections).await),
+            FailureClass::Initialize
+        );
+    }
 }

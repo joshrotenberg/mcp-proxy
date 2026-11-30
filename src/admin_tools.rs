@@ -582,4 +582,56 @@ mod tests {
             other => panic!("expected CallTool, got: {other:?}"),
         }
     }
+
+    #[tokio::test]
+    async fn config_status_tool_reports_status_and_live_backends() {
+        let proxy = make_test_proxy().await;
+        let policy = test_policy();
+        let managed = policy
+            .prepare_http_backend("managed", "http://sentinel-host:9", Some("sentinel"))
+            .unwrap();
+        policy.backend_active(&managed, crate::reload_policy::BackendSource::Admin);
+        let state = AdminToolState {
+            admin_state: make_admin_state(),
+            session_handle: make_session_handle(),
+            config_snapshot: Arc::new(String::new()),
+            proxy: proxy.clone(),
+            reload_policy: policy,
+        };
+        let router = build_admin_router(state, None, false, vec![]);
+        let mut test_proxy = McpProxy::builder("verify", "1.0.0")
+            .backend("admin", ChannelTransport::new(router))
+            .await
+            .build_strict()
+            .await
+            .unwrap();
+        let req = RouterRequest {
+            id: RequestId::Number(1),
+            inner: McpRequest::CallTool(CallToolParams {
+                name: "admin_config_status".to_string(),
+                arguments: serde_json::json!({}),
+                input_responses: None,
+                request_state: None,
+                meta: None,
+                task: None,
+            }),
+            extensions: Extensions::new(),
+        };
+        let resp = test_proxy.call(req).await.expect("infallible");
+        let McpResponse::CallTool(result) = resp.inner.unwrap() else {
+            panic!("expected CallTool");
+        };
+        let text = result.all_text();
+        assert!(!text.contains("sentinel"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"]["last_result"], "startup");
+        let managed = value["effective"]["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|backend| backend["name"] == "managed")
+            .unwrap();
+        assert_eq!(managed["source"], "admin");
+        assert_eq!(managed["state"], "active");
+    }
 }
