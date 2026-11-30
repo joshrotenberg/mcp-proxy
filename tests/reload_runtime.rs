@@ -521,7 +521,12 @@ async fn watched_policy_and_auth_edits_are_rejected_before_any_transport_mutatio
     let value: serde_json::Value = response.json().await.unwrap();
     assert_eq!(value["applied"], false);
     assert_eq!(value["restart_required"], false);
+    assert_eq!(value["changes"]["replaced"], json!(["original"]));
     fixture.wait_status("applied").await;
+    assert_eq!(
+        fixture.status().await["applied_digest"],
+        file_digest(&fixture.path)
+    );
     // The old applied status cannot satisfy the first subsequent call indefinitely.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -973,6 +978,11 @@ async fn watched_file_owns_the_backend_names_it_declares() {
         )
         .await;
     assert_eq!(status, reqwest::StatusCode::CREATED);
+    let effective = fixture.effective().await;
+    assert_eq!(
+        PolicyFixture::backend(&effective, "managed")["source"],
+        "admin"
+    );
     fixture.write_backends(&[
         ("original", original_url.clone()),
         ("dynamic", file_url.clone()),
@@ -995,6 +1005,11 @@ async fn watched_file_owns_the_backend_names_it_declares() {
     let status = fixture.wait_applied_revision(2).await;
     assert_eq!(status["desired_revision"], 2);
     call(&client, "managed/ping", "file").await;
+    let effective = fixture.effective().await;
+    assert_eq!(
+        PolicyFixture::backend(&effective, "managed")["source"],
+        "file"
+    );
     let (status, _) = fixture
         .json(Method::PUT, "backends/managed", json!({"url": managed_url}))
         .await;
@@ -1035,4 +1050,162 @@ async fn management_update_keeps_existing_backend_when_replacement_fails() {
     assert_eq!(status, reqwest::StatusCode::OK);
     call(&client, "original/ping", "replacement").await;
     client.shutdown().await.unwrap();
+}
+
+fn file_digest(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(std::fs::read(path).unwrap())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl PolicyFixture {
+    /// The live configuration; it never contains credentials or backend URLs.
+    async fn effective(&self) -> serde_json::Value {
+        let response = self
+            .request(reqwest::Method::GET, "config/effective", String::new())
+            .await;
+        assert!(response.status().is_success());
+        let value: serde_json::Value = response.json().await.unwrap();
+        let text = value.to_string();
+        assert!(!text.contains("sentinel"), "{text}");
+        // Backend URLs are redacted; the listen address is public.
+        assert!(!text.contains("http://"), "{text}");
+        value
+    }
+    fn backend<'a>(effective: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        effective["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|backend| backend["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from {effective}"))
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_identify_live_revisions_restart_reasons_and_failures() {
+    use serde_json::json;
+    let (original, _original_server) = backend("http", "original").await;
+    let fixture = PolicyFixture::new(config("http", &original, None, 0), true).await;
+    let original_url = ProxyConfig::parse(&fixture.original).unwrap().backends[0]
+        .url
+        .clone()
+        .unwrap();
+    let startup = file_digest(&fixture.path);
+
+    let status = fixture.status().await;
+    assert_eq!(status["startup_digest"], startup);
+    assert_eq!(status["applied_digest"], startup);
+    let effective = fixture.effective().await;
+    assert_eq!(effective["startup_digest"], startup);
+    assert_eq!(effective["policy"]["proxy"]["name"], "reload-runtime");
+    let entry = PolicyFixture::backend(&effective, "original");
+    assert_eq!(entry["source"], "startup");
+    assert_eq!(entry["state"], "active");
+    assert_eq!(entry["transport"], "http");
+
+    // A file revision that adds a backend: digests name that exact file.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dynamic_url = format!("http://{}/", listener.local_addr().unwrap());
+    let _dynamic = serve_revision(listener, "dynamic");
+    fixture.write_backends(&[
+        ("original", original_url.clone()),
+        ("dynamic", dynamic_url.clone()),
+    ]);
+    let status = fixture.wait_applied_revision(1).await;
+    let first = file_digest(&fixture.path);
+    assert_eq!(status["desired_digest"], first);
+    assert_eq!(status["applied_digest"], first);
+    assert_eq!(status["last_attempt_digest"], first);
+    assert!(status["applied_at"].is_string());
+    let effective = fixture.effective().await;
+    assert_eq!(effective["applied_digest"], first);
+    assert_eq!(
+        PolicyFixture::backend(&effective, "dynamic")["source"],
+        "file"
+    );
+
+    // A policy change is rejected with its path; the live revision stays.
+    let mut changed = ProxyConfig::parse(&std::fs::read_to_string(&fixture.path).unwrap()).unwrap();
+    changed.proxy.name = "sentinel-renamed".into();
+    std::fs::write(&fixture.path, serialize(&changed)).unwrap();
+    let status = fixture.wait_status("restart_required").await;
+    assert_eq!(status["applied_digest"], first);
+    assert_eq!(status["desired_digest"], first);
+    assert_eq!(status["last_attempt_digest"], file_digest(&fixture.path));
+    assert_eq!(
+        status["restart_reasons"],
+        json!([{"code": "global_changed", "path": "proxy.name"}])
+    );
+    assert_eq!(fixture.effective().await["applied_digest"], first);
+
+    // A dry run reports what would change, compared with the live set.
+    let dead_url = format!("http://{}/", unreachable_addr());
+    let mut proposed = ProxyConfig::parse(&fixture.original).unwrap();
+    let mut added: mcp_proxy::config::BackendConfig =
+        toml::from_str(&toml::to_string(&proposed.backends[0]).unwrap()).unwrap();
+    added.name = "dead".into();
+    added.url = Some(dead_url.clone());
+    proposed.backends.push(added);
+    let body = serialize(&proposed);
+    let response = fixture
+        .request(reqwest::Method::POST, "config/validate", body.clone())
+        .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let value: serde_json::Value = response.json().await.unwrap();
+    assert!(!value.to_string().contains("sentinel"));
+    assert_eq!(
+        value["changes"],
+        json!({"added": ["dead"], "removed": ["dynamic"], "replaced": [], "unchanged": ["original"]})
+    );
+    assert_eq!(value["restart_reasons"], json!([]));
+    {
+        use sha2::{Digest, Sha256};
+        let expected: String = Sha256::digest(body.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(value["digest"], expected);
+    }
+    let response = fixture
+        .request(
+            reqwest::Method::POST,
+            "config/validate",
+            serialize(&changed),
+        )
+        .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let value: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(
+        value["restart_reasons"],
+        json!([{"code": "global_changed", "path": "proxy.name"}])
+    );
+    assert_eq!(
+        value["changes"]["unchanged"],
+        json!(["dynamic", "original"])
+    );
+
+    // A backend that cannot apply is reported with its failure class and
+    // retry schedule; the admitted revision clears the restart reasons.
+    std::fs::write(&fixture.path, &body).unwrap();
+    let status = fixture.wait_status("failed").await;
+    assert_eq!(status["restart_reasons"], json!([]));
+    assert_eq!(status["desired_digest"], file_digest(&fixture.path));
+    assert_eq!(status["applied_digest"], first);
+    let effective = fixture.effective().await;
+    let dead = PolicyFixture::backend(&effective, "dead");
+    assert_eq!(dead["state"], "missing");
+    assert_eq!(dead["pending_update"]["error"], "initialize");
+    assert!(dead["pending_update"]["attempts"].as_u64().unwrap() >= 1);
+    assert!(dead["pending_update"]["next_retry_at"].is_string());
+    assert!(
+        effective["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|backend| backend["name"] != "dynamic")
+    );
+    assert!(PolicyFixture::backend(&effective, "original")["pending_update"].is_null());
 }

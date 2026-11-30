@@ -1887,6 +1887,12 @@ impl ProxyConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let content =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::load_content(path, &content)
+    }
+
+    /// Load and validate `content`, read from `path`, as [`Self::load`] does.
+    pub(crate) fn load_content(path: &Path, content: &str) -> Result<Self> {
+        let content = content.to_string();
 
         let mut config: Self = match path.extension().and_then(|e| e.to_str()) {
             #[cfg(feature = "yaml")]

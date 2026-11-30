@@ -264,6 +264,7 @@ async fn explicit_authority_gates_http_and_mcp_and_preserves_ordinary_capabiliti
         );
         for name in [
             "config",
+            "config_status",
             "add_backend",
             "list_backends",
             "session_count",

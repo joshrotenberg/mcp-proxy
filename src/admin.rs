@@ -23,10 +23,11 @@
 //! | `GET` | `/admin/circuit-breakers` | Local circuit-breaker state |
 //! | `GET` | `/admin/cache/stats` | Cache hit/miss statistics |
 //! | `POST` | `/admin/cache/clear` | Flush the response cache |
-//! | `GET` | `/admin/config` | Current proxy configuration (sanitized) |
+//! | `GET` | `/admin/config` | Redacted startup configuration (TOML) |
 //! | `PUT` | `/admin/config` | Save admitted config; asynchronous reload or restart required |
 //! | `POST` | `/admin/config/validate` | Validate config and live admission without applying it |
-//! | `GET` | `/admin/config/status` | Last reload attempt and watcher state |
+//! | `GET` | `/admin/config/status` | Last reload attempt, config file digests and restart reasons |
+//! | `GET` | `/admin/config/effective` | Live policy and backend set, with each backend's source and pending update |
 //! | `GET` | `/admin/metrics` | Prometheus metrics scrape endpoint (feature `metrics`) |
 //! | `GET` | `/admin/openapi.json` | OpenAPI spec (feature `openapi`) |
 //!
@@ -570,13 +571,16 @@ async fn handle_add_backend(
         .add_backend(&req.name, policy.connections().wrap(transport))
         .await
     {
-        Ok(()) => (
-            StatusCode::CREATED,
-            Json(BackendOpResponse {
-                ok: true,
-                message: format!("Backend '{}' added", req.name),
-            }),
-        ),
+        Ok(()) => {
+            policy.backend_active(&backend, crate::reload_policy::BackendSource::Admin);
+            (
+                StatusCode::CREATED,
+                Json(BackendOpResponse {
+                    ok: true,
+                    message: format!("Backend '{}' added", req.name),
+                }),
+            )
+        }
         Err(_) => (
             StatusCode::CONFLICT,
             Json(BackendOpResponse {
@@ -626,6 +630,7 @@ async fn handle_remove_backend(
     }
 
     if proxy.remove_backend(&name).await {
+        policy.backend_removed(&name);
         (
             StatusCode::OK,
             Json(BackendOpResponse {
@@ -671,12 +676,22 @@ struct ConfigChangeResponse {
     message: String,
     applied: bool,
     restart_required: bool,
+    /// SHA-256 of the submitted body; the same value `sha256sum` prints for
+    /// a file with that content.
+    digest: String,
+    /// What the submitted revision would change in the live backend set;
+    /// null when the body is not a valid configuration.
+    changes: Option<crate::reload_policy::BackendChanges>,
+    /// Why the submitted revision requires a restart, as codes and
+    /// configuration paths; never values.
+    restart_reasons: Vec<crate::reload_policy::RestartReason>,
 }
 fn config_response(
     status: StatusCode,
     ok: bool,
     message: impl Into<String>,
     restart_required: bool,
+    body: &str,
 ) -> (StatusCode, Json<ConfigChangeResponse>) {
     (
         status,
@@ -685,8 +700,22 @@ fn config_response(
             message: message.into(),
             applied: false,
             restart_required,
+            digest: crate::reload_policy::digest(body.as_bytes()),
+            changes: None,
+            restart_reasons: Vec::new(),
         }),
     )
+}
+/// Fill in what an admitted or rejected `config` would change.
+fn with_changes(
+    mut response: (StatusCode, Json<ConfigChangeResponse>),
+    policy: &crate::reload_policy::ReloadPolicy,
+    config: &crate::config::ProxyConfig,
+    reasons: Vec<crate::reload_policy::RestartReason>,
+) -> (StatusCode, Json<ConfigChangeResponse>) {
+    response.1.changes = Some(policy.changes(config));
+    response.1.restart_reasons = reasons;
+    response
 }
 #[cfg_attr(feature = "openapi", utoipa::path(
     get,
@@ -699,6 +728,18 @@ async fn handle_config_status(
     Extension(policy): Extension<crate::reload_policy::ReloadPolicy>,
 ) -> Json<crate::reload_policy::ReloadStatus> {
     Json(policy.status())
+}
+#[cfg_attr(feature = "openapi", utoipa::path(
+    get,
+    path = "/admin/config/effective",
+    description = "Read the live configuration: the redacted startup policy, which cannot change without a restart, and the live backend set with each backend's source and pending update. Never includes URLs, commands, headers, tokens or error messages.",
+    operation_id = "effective_config",
+    responses((status = 200, description = "Live configuration", body = crate::reload_policy::EffectiveConfig, content_type = "application/json"))
+))]
+async fn handle_effective_config(
+    Extension(policy): Extension<crate::reload_policy::ReloadPolicy>,
+) -> Json<crate::reload_policy::EffectiveConfig> {
+    Json(policy.effective())
 }
 #[cfg_attr(feature = "openapi", utoipa::path(
     post,
@@ -718,20 +759,26 @@ async fn handle_validate_config(
     match crate::config::ProxyConfig::parse(&body).and_then(resolve_config) {
         Ok(config) => {
             if let Err(error) = policy.check(&config) {
-                return config_response(StatusCode::CONFLICT, false, error.to_string(), true);
+                let reasons = crate::reload_policy::restart_reasons(&error);
+                let response =
+                    config_response(StatusCode::CONFLICT, false, error.to_string(), true, &body);
+                return with_changes(response, &policy, &config, reasons);
             }
-            config_response(
+            let response = config_response(
                 StatusCode::OK,
                 true,
                 "Valid config; supported live changes only. Validation does not apply changes",
                 !policy.status().watcher_active,
-            )
+                &body,
+            );
+            with_changes(response, &policy, &config, Vec::new())
         }
         Err(error) => config_response(
             StatusCode::BAD_REQUEST,
             false,
             format!("Invalid config: {error}"),
             false,
+            &body,
         ),
     }
 }
@@ -858,13 +905,16 @@ async fn handle_update_backend(
         .replace_backend(&name, policy.connections().wrap(transport))
         .await
     {
-        Ok(()) => (
-            StatusCode::OK,
-            Json(BackendOpResponse {
-                ok: true,
-                message: format!("Backend '{name}' updated"),
-            }),
-        ),
+        Ok(()) => {
+            policy.backend_active(&backend, crate::reload_policy::BackendSource::Admin);
+            (
+                StatusCode::OK,
+                Json(BackendOpResponse {
+                    ok: true,
+                    message: format!("Backend '{name}' updated"),
+                }),
+            )
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(BackendOpResponse {
@@ -1053,12 +1103,17 @@ async fn handle_update_config(
                 false,
                 format!("Invalid config: {error}"),
                 false,
+                &body,
             );
         }
     };
     if let Err(error) = policy.check(&config) {
+        let reasons = crate::reload_policy::restart_reasons(&error);
+        policy.record_attempt(Some(crate::reload_policy::digest(body.as_bytes())));
+        policy.record_rejected(reasons.clone());
         policy.record("restart_required", false, true);
-        return config_response(StatusCode::CONFLICT, false, error.to_string(), true);
+        let response = config_response(StatusCode::CONFLICT, false, error.to_string(), true, &body);
+        return with_changes(response, &policy, &config, reasons);
     }
     let Some(path) = config_path else {
         return config_response(
@@ -1066,14 +1121,17 @@ async fn handle_update_config(
             false,
             "No config file path available",
             false,
+            &body,
         );
     };
+    let changes = policy.changes(&config);
     if std::fs::write(&path, &body).is_err() {
         return config_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             false,
             "Failed to write config file",
             false,
+            &body,
         );
     }
     let active = policy.status().watcher_active;
@@ -1086,7 +1144,7 @@ async fn handle_update_config(
         false,
         !active,
     );
-    config_response(
+    let mut response = config_response(
         StatusCode::OK,
         true,
         if active {
@@ -1095,7 +1153,10 @@ async fn handle_update_config(
             "Config saved; restart required because no watcher is active"
         },
         !active,
-    )
+        &body,
+    );
+    response.1.changes = Some(changes);
+    response
 }
 
 #[cfg_attr(feature = "openapi", utoipa::path(
@@ -1167,6 +1228,7 @@ admin_routes! {
     "/config" => { get: handle_get_config, put: handle_update_config },
     "/config/validate" => { post: handle_validate_config },
     "/config/status" => { get: handle_config_status },
+    "/config/effective" => { get: handle_effective_config },
     "/backends/{name}/health" => { get: handle_single_backend_health },
     "/backends/{name}/health/history" => { get: handle_backend_health_history },
     "/backends/add" => { post: handle_add_backend },
@@ -1344,7 +1406,7 @@ mod tests {
             }
         }
         assert_eq!(actual, admin_operations().into_iter().collect());
-        assert_eq!(actual.len(), 20);
+        assert_eq!(actual.len(), 21);
         fn references(value: &serde_json::Value, root: &serde_json::Value) {
             match value {
                 serde_json::Value::Object(map) => {

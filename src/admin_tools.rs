@@ -66,6 +66,7 @@ struct SessionResult {
 /// - `proxy/session_count` -- active session count
 /// - `proxy/add_backend` -- dynamically add an HTTP backend
 /// - `proxy/config` -- redacted configuration diagnostics (TOML)
+/// - `proxy/config_status` -- reload status and the live configuration (JSON)
 /// - `proxy/call_tool` -- (search mode only) invoke any backend tool by name
 pub async fn register_admin_tools(
     proxy: &McpProxy,
@@ -185,6 +186,27 @@ fn build_admin_router(
         })
         .build();
 
+    let state_for_config_status = state.clone();
+    let config_status = ToolBuilder::new("config_status")
+        .description(
+            "Show reload status (config file digests, last attempt, restart reasons) and the \
+             live configuration (redacted startup policy and live backends); never includes \
+             URLs, commands, headers, tokens or error messages",
+        )
+        .handler(move |_: NoParams| {
+            let policy = state_for_config_status.reload_policy.clone();
+            async move {
+                let result = serde_json::json!({
+                    "status": policy.status(),
+                    "effective": policy.effective(),
+                });
+                Ok(CallToolResult::text(
+                    serde_json::to_string_pretty(&result).unwrap(),
+                ))
+            }
+        })
+        .build();
+
     let state_for_health = state.clone();
     let health_check = ToolBuilder::new("health_check")
         .description("Get cached health check results for all backends")
@@ -229,12 +251,14 @@ fn build_admin_router(
         .handler(move |input: AddBackendInput| {
             let s = state_for_add.clone();
             async move {
-                if let Err(error) =
-                    s.reload_policy
+                let backend =
+                    match s
+                        .reload_policy
                         .prepare_http_backend(&input.name, &input.url, None)
-                {
-                    return Ok(CallToolResult::error(error.to_string()));
-                }
+                    {
+                        Ok(backend) => backend,
+                        Err(error) => return Ok(CallToolResult::error(error.to_string())),
+                    };
                 if let Err(error) = s.reload_policy.check_backend_change(&input.name) {
                     return Ok(CallToolResult::error(error.to_string()));
                 }
@@ -248,10 +272,14 @@ fn build_admin_router(
                     .add_backend(&input.name, s.reload_policy.connections().wrap(transport))
                     .await
                 {
-                    Ok(()) => Ok(CallToolResult::text(format!(
-                        "Backend '{}' added successfully",
-                        input.name
-                    ))),
+                    Ok(()) => {
+                        s.reload_policy
+                            .backend_active(&backend, crate::reload_policy::BackendSource::Admin);
+                        Ok(CallToolResult::text(format!(
+                            "Backend '{}' added successfully",
+                            input.name
+                        )))
+                    }
                     // Transport errors may contain URL credentials or headers.
                     Err(_) => Ok(CallToolResult::error(
                         "Failed to add backend; check backend reachability and configuration",
@@ -267,7 +295,8 @@ fn build_admin_router(
         .tool(health_check)
         .tool(session_count)
         .tool(add_backend)
-        .tool(config_tool);
+        .tool(config_tool)
+        .tool(config_status);
 
     if search_mode {
         let call_tool = ToolBuilder::new("call_tool")
@@ -552,5 +581,57 @@ mod tests {
             }
             other => panic!("expected CallTool, got: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn config_status_tool_reports_status_and_live_backends() {
+        let proxy = make_test_proxy().await;
+        let policy = test_policy();
+        let managed = policy
+            .prepare_http_backend("managed", "http://sentinel-host:9", Some("sentinel"))
+            .unwrap();
+        policy.backend_active(&managed, crate::reload_policy::BackendSource::Admin);
+        let state = AdminToolState {
+            admin_state: make_admin_state(),
+            session_handle: make_session_handle(),
+            config_snapshot: Arc::new(String::new()),
+            proxy: proxy.clone(),
+            reload_policy: policy,
+        };
+        let router = build_admin_router(state, None, false, vec![]);
+        let mut test_proxy = McpProxy::builder("verify", "1.0.0")
+            .backend("admin", ChannelTransport::new(router))
+            .await
+            .build_strict()
+            .await
+            .unwrap();
+        let req = RouterRequest {
+            id: RequestId::Number(1),
+            inner: McpRequest::CallTool(CallToolParams {
+                name: "admin_config_status".to_string(),
+                arguments: serde_json::json!({}),
+                input_responses: None,
+                request_state: None,
+                meta: None,
+                task: None,
+            }),
+            extensions: Extensions::new(),
+        };
+        let resp = test_proxy.call(req).await.expect("infallible");
+        let McpResponse::CallTool(result) = resp.inner.unwrap() else {
+            panic!("expected CallTool");
+        };
+        let text = result.all_text();
+        assert!(!text.contains("sentinel"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["status"]["last_result"], "startup");
+        let managed = value["effective"]["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|backend| backend["name"] == "managed")
+            .unwrap();
+        assert_eq!(managed["source"], "admin");
+        assert_eq!(managed["state"], "active");
     }
 }

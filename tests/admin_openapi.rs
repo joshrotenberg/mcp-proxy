@@ -252,7 +252,7 @@ mod contracts {
                 }
             }
         }
-        assert_eq!(operations, 20);
+        assert_eq!(operations, 21);
         for path in [
             "/admin/openapi.json",
             "/admin/backends",
@@ -265,6 +265,7 @@ mod contracts {
             "/admin/circuit-breakers",
             "/admin/config",
             "/admin/config/status",
+            "/admin/config/effective",
             "/admin/backends/api/health/history",
         ] {
             let documented = path.replace("/api/", "/{name}/");

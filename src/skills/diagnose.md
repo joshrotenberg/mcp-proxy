@@ -42,5 +42,6 @@ Verify private fields against the original file locally; never request secrets.
 - `proxy/list_backends` -- backend status and health
 - `proxy/health_check` -- health summary
 - `proxy/session_count` -- active sessions
-- `proxy/config` -- current configuration
+- `proxy/config` -- redacted startup configuration
+- `proxy/config_status` -- which config file revision is live, restart reasons, and backends whose update failed
 - `proxy/search_tools` -- find tools (if discovery enabled)
