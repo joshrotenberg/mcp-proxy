@@ -200,8 +200,10 @@ where
     }
     fn call(&mut self, req: RouterRequest) -> Self::Future {
         let namespace = self.namespaces.requested(&req.inner);
+        let call_id = crate::diagnostics::CallRecord::of(&req.extensions)
+            .map(|record| record.call_id().to_string());
         let span = tracing::info_span!(target:"mcp::trace","mcp.request",
-            mcp.method=method(&req.inner),mcp.namespace=%namespace,
+            mcp.method=method(&req.inner),mcp.namespace=%namespace,mcp.call_id=call_id.as_deref(),
             mcp.outcome=tracing::field::Empty,otel.kind="server",otel.status_code=tracing::field::Empty);
         let mut completion = Completion {
             span: span.clone(),

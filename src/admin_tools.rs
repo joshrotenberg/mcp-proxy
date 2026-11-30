@@ -37,6 +37,8 @@ struct BackendInfo {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    age_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +145,7 @@ fn build_admin_router(
                         consecutive_failures: b.consecutive_failures,
                         error: b.error.clone(),
                         transport: b.transport.clone(),
+                        age_seconds: b.age_seconds,
                     })
                     .collect();
 
@@ -223,6 +226,7 @@ fn build_admin_router(
                         consecutive_failures: b.consecutive_failures,
                         error: b.error.clone(),
                         transport: b.transport.clone(),
+                        age_seconds: b.age_seconds,
                     })
                     .collect();
                 let healthy_count = backends.iter().filter(|b| b.healthy).count();
@@ -269,7 +273,11 @@ fn build_admin_router(
                 let transport = tower_mcp::client::HttpClientTransport::new(&input.url);
                 match s
                     .proxy
-                    .add_backend(&input.name, s.reload_policy.connections().wrap(transport))
+                    .add_backend_with_layer(
+                        &input.name,
+                        s.reload_policy.connections().wrap(transport),
+                        crate::diagnostics::DynamicAttempts::new(&input.name),
+                    )
                     .await
                 {
                     Ok(()) => {

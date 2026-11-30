@@ -139,7 +139,14 @@ const MAX_HEALTH_HISTORY: usize = 100;
 impl AdminState {
     /// Get a snapshot of backend health status.
     pub async fn health(&self) -> Vec<BackendStatus> {
-        self.health.read().await.clone()
+        let now = Utc::now();
+        let mut health = self.health.read().await.clone();
+        for status in &mut health {
+            status.age_seconds = status
+                .last_checked_at
+                .map(|checked| (now - checked).num_seconds().max(0) as u64);
+        }
+        health
     }
 
     /// Proxy name from config.
@@ -174,6 +181,8 @@ pub struct BackendStatus {
     pub error: Option<String>,
     /// Transport type (e.g. "stdio", "http").
     pub transport: Option<String>,
+    /// Seconds since `last_checked_at`, computed when the status is read.
+    pub age_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -302,6 +311,7 @@ pub fn spawn_health_checker(
                                 Some("ping failed".to_string())
                             },
                             transport: meta.map(|m| m.transport.clone()),
+                            age_seconds: None,
                         }
                     })
                     .collect();
@@ -405,7 +415,13 @@ struct HealthResponse {
 ))]
 async fn handle_metrics(
     Extension(handle): Extension<Option<metrics_exporter_prometheus::PrometheusHandle>>,
+    Extension(recorder): Extension<Option<crate::metrics::MetricsRecorder>>,
+    Extension(state): Extension<AdminState>,
+    Extension(policy): Extension<crate::reload_policy::ReloadPolicy>,
 ) -> impl IntoResponse {
+    if let Some(recorder) = recorder {
+        state_gauges(&recorder, &state, &policy).await;
+    }
     match handle {
         Some(h) => {
             h.run_upkeep();
@@ -413,6 +429,47 @@ async fn handle_metrics(
         }
         None => String::new(),
     }
+}
+
+/// Set gauges and counters that describe state rather than requests, just
+/// before a scrape: backend health and check time for startup backends
+/// (runtime-added ones are omitted to keep the label set fixed), and watcher
+/// reload results.
+#[cfg(feature = "metrics")]
+async fn state_gauges(
+    recorder: &crate::metrics::MetricsRecorder,
+    state: &AdminState,
+    policy: &crate::reload_policy::ReloadPolicy,
+) {
+    let (names, separator) = policy.startup_backends();
+    let health = state.health().await;
+    let reloads = policy.reload_counts();
+    let failed = policy.status().failed_backends.len();
+    recorder.emit(|| {
+        for status in &health {
+            let Some(name) = names.iter().find(|name| {
+                status
+                    .namespace
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest == separator)
+            }) else {
+                continue;
+            };
+            metrics::gauge!("mcp_proxy_backend_healthy", "backend" => name.clone())
+                .set(if status.healthy { 1.0 } else { 0.0 });
+            if let Some(checked) = status.last_checked_at {
+                metrics::gauge!(
+                    "mcp_proxy_backend_health_checked_timestamp_seconds",
+                    "backend" => name.clone()
+                )
+                .set(checked.timestamp_millis() as f64 / 1000.0);
+            }
+        }
+        for (result, count) in reloads {
+            metrics::counter!("mcp_proxy_config_reloads_total", "result" => result).absolute(count);
+        }
+        metrics::gauge!("mcp_proxy_config_failed_backends").set(failed as f64);
+    });
 }
 
 #[cfg(not(feature = "metrics"))]
@@ -568,7 +625,11 @@ async fn handle_add_backend(
     }
 
     match proxy
-        .add_backend(&req.name, policy.connections().wrap(transport))
+        .add_backend_with_layer(
+            &req.name,
+            policy.connections().wrap(transport),
+            crate::diagnostics::DynamicAttempts::new(&req.name),
+        )
         .await
     {
         Ok(()) => {
@@ -902,7 +963,11 @@ async fn handle_update_backend(
     }
 
     match proxy
-        .replace_backend(&name, policy.connections().wrap(transport))
+        .replace_backend_with_layer(
+            &name,
+            policy.connections().wrap(transport),
+            crate::diagnostics::DynamicAttempts::new(&name),
+        )
         .await
     {
         Ok(()) => {
@@ -1330,6 +1395,8 @@ pub fn admin_router(
         config_path,
         cb_handles,
         crate::reload_policy::ReloadPolicy::new(config),
+        #[cfg(feature = "metrics")]
+        None,
     )
 }
 
@@ -1344,6 +1411,7 @@ pub(crate) fn admin_router_with_policy(
     config_path: Option<std::path::PathBuf>,
     cb_handles: std::collections::HashMap<String, crate::proxy::CbHandle>,
     reload_policy: crate::reload_policy::ReloadPolicy,
+    #[cfg(feature = "metrics")] metrics_recorder: Option<crate::metrics::MetricsRecorder>,
 ) -> Router {
     let config_toml = std::sync::Arc::new(crate::config_view::redacted_config_toml(config));
 
@@ -1358,7 +1426,9 @@ pub(crate) fn admin_router_with_policy(
         .layer(Extension(reload_policy));
 
     #[cfg(feature = "metrics")]
-    let router = router.layer(Extension(metrics_handle));
+    let router = router
+        .layer(Extension(metrics_handle))
+        .layer(Extension(metrics_recorder));
     #[cfg(not(feature = "metrics"))]
     let _ = metrics_handle;
 
@@ -1445,6 +1515,7 @@ mod tests {
             consecutive_failures: 0,
             error: None,
             transport: Some("http".to_string()),
+            age_seconds: None,
         }
     }
 
@@ -1456,6 +1527,7 @@ mod tests {
             consecutive_failures: 3,
             error: Some("ping failed".to_string()),
             transport: Some("stdio".to_string()),
+            age_seconds: None,
         }
     }
 

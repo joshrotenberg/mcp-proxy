@@ -233,6 +233,7 @@ where
             } else {
                 "Explicit management authority is required"
             };
+            crate::diagnostics::deny(&request.extensions, "management");
             return Box::pin(async move {
                 Ok(RouterResponse {
                     id: request.id,

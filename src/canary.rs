@@ -238,7 +238,9 @@ where
                 canary = %mapping.canary_prefix,
                 "Routing request to canary backend"
             );
-            rewrite_to_canary(req, mapping)
+            let mut req = rewrite_to_canary(req, mapping);
+            crate::diagnostics::set_kind(&mut req.extensions, "canary");
+            req
         } else {
             req
         };

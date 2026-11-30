@@ -221,8 +221,9 @@ fn print_config_summary(config: &ProxyConfig) -> Result<()> {
 fn logging_filter(config: &ProxyConfig) -> String {
     // Request records are explicitly enabled at INFO, independently of general
     // application verbosity. Keep disabled request targets off in every format.
+    // Backend attempt events are DEBUG, so `log_level = "debug"` enables them.
     format!(
-        "tower_mcp={level},mcp_proxy={level},mcp::audit={audit},mcp::access={access},mcp::trace={trace}",
+        "tower_mcp={level},mcp_proxy={level},mcp::backend={level},mcp::audit={audit},mcp::access={access},mcp::trace={trace}",
         trace = if config.observability.tracing.enabled {
             "info"
         } else {

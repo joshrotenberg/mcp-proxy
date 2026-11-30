@@ -6,6 +6,9 @@
 //! The CLI enables this INFO target independently of application verbosity when
 //! `observability.access_log.enabled` is true. Arguments, credential headers and
 //! response bodies are omitted; request target identifiers remain logged.
+//! Each record carries the call's `call_id`, the caller's `principal` and a
+//! `session` fingerprint, the backend that answered (`served_by`) and the
+//! control that denied the call (`denied_by`).
 //!
 //! The backend name is derived from the namespace prefix of the tool name. For
 //! example, with separator `/`, a tool named `math/add` belongs to backend
@@ -116,6 +119,8 @@ where
             .as_deref()
             .and_then(|t| extract_backend(t, &self.separator))
             .map(|s| s.to_string());
+        let record = crate::diagnostics::CallRecord::of(&req.extensions);
+        let (principal, session) = crate::diagnostics::caller(&req.extensions);
         let start = Instant::now();
         let fut = self.inner.call(req);
 
@@ -125,39 +130,23 @@ where
 
             let outcome = crate::outcome::Outcome::from_result(&result);
             let status = outcome.status();
+            let summary = record.map(|record| record.summary()).unwrap_or_default();
+            let call_id = (!summary.call_id.is_empty()).then_some(summary.call_id.as_str());
 
-            match (target, backend) {
-                (Some(name), Some(be)) => {
-                    tracing::info!(
-                        target: "mcp::access",
-                        method = %method,
-                        target = %name,
-                        backend = %be,
-                        duration_ms = duration_ms,
-                        status = %status,
-                        outcome = outcome.as_str(),
-                    );
-                }
-                (Some(name), None) => {
-                    tracing::info!(
-                        target: "mcp::access",
-                        method = %method,
-                        target = %name,
-                        duration_ms = duration_ms,
-                        status = %status,
-                        outcome = outcome.as_str(),
-                    );
-                }
-                _ => {
-                    tracing::info!(
-                        target: "mcp::access",
-                        method = %method,
-                        duration_ms = duration_ms,
-                        status = %status,
-                        outcome = outcome.as_str(),
-                    );
-                }
-            }
+            tracing::info!(
+                target: "mcp::access",
+                method = %method,
+                target = target.as_deref(),
+                backend = backend.as_deref(),
+                served_by = summary.served_by.as_deref(),
+                duration_ms = duration_ms,
+                status = %status,
+                outcome = outcome.as_str(),
+                denied_by = summary.denied_by,
+                call_id,
+                principal = principal.as_deref(),
+                session = session.as_deref(),
+            );
 
             result
         })

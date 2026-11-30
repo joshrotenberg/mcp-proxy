@@ -55,6 +55,11 @@ impl MetricsRecorder {
         handle.run_upkeep();
         handle.render()
     }
+    /// Run synchronous metric emissions against this recorder.
+    pub(crate) fn emit(&self, record: impl FnOnce()) {
+        metrics::with_local_recorder(self.recorder.as_ref(), record);
+        self.maintain();
+    }
     fn maintain(&self) {
         if let Ok(mut last) = self.upkeep.try_lock()
             && last.elapsed() >= std::time::Duration::from_secs(1)

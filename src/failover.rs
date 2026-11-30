@@ -298,10 +298,12 @@ where
 
                 // The failover attempt is the client's own request: keep its
                 // caller identity, forwarded credentials, and cancellation.
+                let mut extensions = req.extensions.clone();
+                crate::diagnostics::set_kind(&mut extensions, "failover");
                 let (failover_req, next_probe) = attempt(&RouterRequest {
                     id: req.id.clone(),
                     inner: failover_request,
-                    extensions: req.extensions.clone(),
+                    extensions,
                 });
                 probe = next_probe;
 

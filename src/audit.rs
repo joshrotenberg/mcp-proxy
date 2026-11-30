@@ -2,6 +2,12 @@
 //!
 //! Backend error messages may echo credentials or arguments. Keep only the
 //! error code in diagnostics, leaving the client-visible response untouched.
+//!
+//! Each record also carries the call's diagnostics: `call_id`, the caller's
+//! `principal` and `session` fingerprint, the control that denied the call
+//! (`denied_by`), the local limit that rejected its last backend attempt
+//! (`rejected_by`), the backend that answered (`served_by`), the number of
+//! backend attempts excluding mirror copies, and `cache` and `coalesced`.
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
@@ -54,12 +60,16 @@ where
         let destructive = tool
             .as_deref()
             .and_then(|name| annotations.map(|map| map.is_destructive(name)));
+        let record = crate::diagnostics::CallRecord::of(&req.extensions);
+        let (principal, session) = crate::diagnostics::caller(&req.extensions);
         let start = Instant::now();
         let future = self.inner.call(req);
         Box::pin(async move {
             let response = future.await?;
             let outcome = crate::outcome::Outcome::from_response(&response);
+            let summary = record.map(|record| record.summary()).unwrap_or_default();
             let status = match (&response.inner, outcome) {
+                _ if summary.denied_by.is_some() => "denied",
                 (_, crate::outcome::Outcome::Success) => "success",
                 (Err(error), crate::outcome::Outcome::ClientError)
                     if error.code == -32602 || error.code == -32007 =>
@@ -70,11 +80,16 @@ where
             };
             let error_code = response.inner.as_ref().err().map(|error| error.code);
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let call_id = (!summary.call_id.is_empty()).then_some(summary.call_id.as_str());
             tracing::info!(
                 target: "mcp::audit", %method, %request_id,
                 tool = tool.as_deref(), resource_uri = resource_uri.as_deref(),
                 prompt = prompt.as_deref(), duration_ms, status, error_code,
-                read_only, destructive, outcome = outcome.as_str(), "audit",
+                read_only, destructive, outcome = outcome.as_str(),
+                call_id, principal = principal.as_deref(), session = session.as_deref(),
+                denied_by = summary.denied_by, rejected_by = summary.rejected_by,
+                served_by = summary.served_by.as_deref(), attempts = summary.attempts,
+                cache = summary.cache, coalesced = summary.coalesced, "audit",
             );
             Ok(response)
         })

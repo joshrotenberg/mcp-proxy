@@ -254,6 +254,7 @@ where
         // Register on first poll, so an unpolled future occupies no table slot.
         let service = self.clone();
         let request_id = req.id.clone();
+        let extensions = req.extensions.clone();
 
         Box::pin(async move {
             match service.elect(key) {
@@ -274,6 +275,7 @@ where
                     Ok(response)
                 }
                 Election::Follower(follower) => {
+                    crate::diagnostics::coalesced(&extensions);
                     let mut result = follower.0.result.clone();
                     let wait = async {
                         loop {

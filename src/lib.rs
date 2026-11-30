@@ -388,6 +388,7 @@ pub mod config;
 mod config_env;
 mod config_validation;
 mod config_view;
+mod diagnostics;
 #[cfg(feature = "discovery")]
 pub mod discovery;
 pub mod execution;

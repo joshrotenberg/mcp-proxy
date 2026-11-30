@@ -272,6 +272,7 @@ where
         // Missing verified claims indicate a broken authentication boundary.
         let roles = match config.resolve_role(&req.extensions) {
             RoleResolution::Invalid => {
+                crate::diagnostics::deny(&req.extensions, "rbac");
                 return Box::pin(async move {
                     Ok(RouterResponse {
                         id: request_id,
@@ -285,6 +286,7 @@ where
             // this is rejected; otherwise it preserves the legacy pass-through.
             RoleResolution::Unmapped => {
                 if config.default_deny {
+                    crate::diagnostics::deny(&req.extensions, "rbac");
                     return Box::pin(async move {
                         Ok(RouterResponse {
                             id: request_id,
@@ -309,6 +311,7 @@ where
             && !config.is_tool_allowed(&roles, &params.name)
         {
             let tool_name = params.name.clone();
+            crate::diagnostics::deny(&req.extensions, "rbac");
             return Box::pin(async move {
                 Ok(RouterResponse {
                     id: request_id,
