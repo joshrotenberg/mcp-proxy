@@ -23,10 +23,11 @@
 //! | `GET` | `/admin/circuit-breakers` | Local circuit-breaker state |
 //! | `GET` | `/admin/cache/stats` | Cache hit/miss statistics |
 //! | `POST` | `/admin/cache/clear` | Flush the response cache |
-//! | `GET` | `/admin/config` | Current proxy configuration (sanitized) |
+//! | `GET` | `/admin/config` | Redacted startup configuration (TOML) |
 //! | `PUT` | `/admin/config` | Save admitted config; asynchronous reload or restart required |
 //! | `POST` | `/admin/config/validate` | Validate config and live admission without applying it |
-//! | `GET` | `/admin/config/status` | Last reload attempt and watcher state |
+//! | `GET` | `/admin/config/status` | Last reload attempt, config file digests and restart reasons |
+//! | `GET` | `/admin/config/effective` | Live policy and backend set, with each backend's source and pending update |
 //! | `GET` | `/admin/metrics` | Prometheus metrics scrape endpoint (feature `metrics`) |
 //! | `GET` | `/admin/openapi.json` | OpenAPI spec (feature `openapi`) |
 //!
@@ -1405,7 +1406,7 @@ mod tests {
             }
         }
         assert_eq!(actual, admin_operations().into_iter().collect());
-        assert_eq!(actual.len(), 20);
+        assert_eq!(actual.len(), 21);
         fn references(value: &serde_json::Value, root: &serde_json::Value) {
             match value {
                 serde_json::Value::Object(map) => {

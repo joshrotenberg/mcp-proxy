@@ -139,6 +139,7 @@ pub(crate) enum FailureClass {
     /// The stdio command could not be started.
     Spawn,
     /// The WebSocket connection could not be opened.
+    #[cfg_attr(not(feature = "websocket"), allow(dead_code))]
     Connect,
     /// MCP initialization failed; for HTTP this includes connection errors.
     Initialize,

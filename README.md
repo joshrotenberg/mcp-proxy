@@ -581,7 +581,8 @@ Authenticated `GET /admin/config/status` reports `watcher_active`, `last_result`
 `pending`, `applied`, `invalid`, `restart_required`, `failed`, and `stopped`.
 It also reports `desired_revision` (a counter of admitted file revisions, 0 at
 startup), `applied_revision` (the newest one fully applied), and
-`failed_backends`. A changed backend is connected and initialized before it takes
+`failed_backends`. See [Reload diagnostics](#reload-diagnostics) for digests,
+restart reasons and the live backend set. A changed backend is connected and initialized before it takes
 over its name, so a failed connection keeps the previous backend serving. Failed
 backends are retried with backoff doubling from 1s to a 60s cap until they apply
 or leave the file; a new file event restarts the backoff. GET `/admin/config`
@@ -598,6 +599,82 @@ must retain the returned `ConfigWatcher` while using reloaded transports and
 ensure the initial file describes their constructed proxy. Dropping the handle
 cancels it; `shutdown().await` cancels and joins its worker thread. The configured
 Proxy captures its resolved startup policy independently of later file edits.
+
+### Reload diagnostics
+
+These endpoints answer which configuration is live, and why a revision did not
+apply, without logs. None of them includes URLs, commands, headers, tokens,
+environment values or error messages.
+
+**Which file is live.** `GET /admin/config/status` identifies config file
+revisions by the SHA-256 digest of the file bytes, the same value `sha256sum
+proxy.toml` prints:
+
+| Field | Meaning |
+|---|---|
+| `startup_digest` | The file the proxy started from |
+| `desired_digest` | The newest admitted file |
+| `applied_digest` | The newest file whose backends all serve |
+| `last_attempt_digest` | The file the last attempt read, including a rejected or invalid one |
+| `last_attempt_at`, `applied_at` | RFC 3339 timestamps |
+| `restart_reasons` | Why the last rejected revision needs a restart |
+
+Digests are `null` for a proxy built without a config file. The digest covers
+the file as written, before `${VAR}` substitution, so secrets supplied through
+environment references never enter it. Secrets written inline do: a digest
+cannot be reversed, but an admin reader who knows the rest of the file could
+test guesses of a weak inline secret. Backends imported through
+`import_backends` are not part of the digest.
+
+**Why a revision needs a restart.** Each restart reason is a code and a
+configuration path, never a value:
+
+| Code | Example path | Meaning |
+|---|---|---|
+| `global_changed` | `proxy.rate_limit`, `auth` | A setting outside `backends` differs from startup |
+| `policy_backend_changed` | `backends.api.retry`, `backends.api` | A backend with startup policy changed or was removed |
+| `referenced_backend_changed` | `backends.api` | The backend is a routing or composite target |
+| `backend_policy_added` | `backends.new.cache` | An added or changed plain backend sets policy fields |
+
+**What a revision would change.** `POST /admin/config/validate` and
+`PUT /admin/config` responses report the submitted body's `digest`, its
+`restart_reasons`, and `changes`: the backends it would add, remove, replace
+(a connection field changed; which one is not reported) or leave unchanged,
+compared with the live backend set. Backends added through the admin API are
+outside the file and are never listed as removed.
+
+**What is live.** `GET /admin/config/effective` returns `policy`, the redacted
+startup configuration (it cannot change without a restart, so it is the live
+policy), and `backends`, the live backend set:
+
+```json
+{
+  "name": "search",
+  "transport": "http",
+  "source": "file",
+  "restart_to_change": false,
+  "state": "missing",
+  "pending_update": {
+    "error": "initialize",
+    "attempts": 3,
+    "next_retry_at": "2026-11-29T22:41:10Z"
+  }
+}
+```
+
+- `source` is `startup`, `file` (added or replaced by the watched file) or
+  `admin` (the admin API or `proxy/add_backend`).
+- `restart_to_change` is true for backends with startup policy and for routing
+  or composite targets.
+- `state` is `active` when the backend is registered, or `missing` when the file
+  declares it but it has never applied. An `active` backend with a
+  `pending_update` is still the previous revision.
+- `pending_update.error` is `config`, `spawn` (stdio command), `connect`
+  (WebSocket) or `initialize` (MCP initialization; for HTTP this includes
+  connection errors).
+
+The `proxy/config_status` admin tool returns the status and the effective view
+together.
 
 ### OAuth resource identity and endpoint setup
 
@@ -865,6 +942,7 @@ MCP tools (under `proxy/` namespace):
 - `proxy/session_count` -- active session count
 - `proxy/add_backend` -- dynamically add an HTTP backend
 - `proxy/config` -- redacted configuration diagnostics
+- `proxy/config_status` -- reload status and the live configuration (see [Reload diagnostics](#reload-diagnostics))
 
 `GET /admin/config`, `proxy/config`, and the `proxy/check_config` and
 `proxy/explain_config` prompts share an allowlisted diagnostic view. Credentials,
