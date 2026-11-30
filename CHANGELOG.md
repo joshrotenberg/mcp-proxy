@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1] - 2026-11-30
+
+### Features
+
+- Effective-config and reload diagnostics (closes #302) ([#388](https://github.com/joshrotenberg/mcp-proxy/pull/388))
+
+
+
 ## [0.9.0] - 2026-11-27
 
 ### Bug Fixes
