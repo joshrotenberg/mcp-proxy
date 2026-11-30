@@ -653,6 +653,9 @@ where
             .as_ref()
             .is_some_and(|policy| !policy.shareable(&req.inner));
         let resolved = if excluded || is_task_call(&req.inner) {
+            if resolve_cache(&caches, &req.inner).is_some() {
+                crate::diagnostics::cache(&req.extensions, "bypass");
+            }
             None
         } else {
             resolve_cache(&caches, &req.inner).map(|(store, key, stats)| {
@@ -673,6 +676,7 @@ where
                 if let Some(cached) = store.get(&key).await
                     && crate::outcome::cacheable(&cached)
                 {
+                    crate::diagnostics::cache(&req.extensions, "hit");
                     stats.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(RouterResponse {
                         id: req.id,
@@ -681,6 +685,7 @@ where
                 }
 
                 stats.misses.fetch_add(1, Ordering::Relaxed);
+                crate::diagnostics::cache(&req.extensions, "miss");
                 let result = inner.call(req).await;
 
                 // Only cache successful MCP responses

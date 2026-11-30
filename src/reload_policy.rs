@@ -212,6 +212,8 @@ struct Inner {
     plain_policy: Value,
     status: Mutex<ReloadStatus>,
     live: Mutex<BTreeMap<String, LiveBackend>>,
+    // Watcher reload attempts by result, for metrics.
+    reloads: Mutex<BTreeMap<&'static str, u64>>,
     // Backend names declared by the newest admitted file revision. While the
     // watcher is active, only the file may change them.
     file_names: Mutex<HashSet<String>>,
@@ -303,6 +305,7 @@ impl ReloadPolicy {
                 restart_reasons: Vec::new(),
             }),
             live: Mutex::new(BTreeMap::new()),
+            reloads: Mutex::new(BTreeMap::new()),
             file_names: Mutex::new(file_names),
             mutations: tokio::sync::Mutex::new(()),
         }));
@@ -390,6 +393,40 @@ impl ReloadPolicy {
         status.last_result = result;
         status.applied = applied;
         status.restart_required = restart_required;
+    }
+    /// Count a watcher reload attempt that ended with `result`.
+    pub fn count_reload(&self, result: &'static str) {
+        *self
+            .0
+            .reloads
+            .lock()
+            .expect("reload counts")
+            .entry(result)
+            .or_insert(0) += 1;
+    }
+    /// Watcher reload attempts by result.
+    #[cfg(feature = "metrics")]
+    pub fn reload_counts(&self) -> Vec<(&'static str, u64)> {
+        self.0
+            .reloads
+            .lock()
+            .expect("reload counts")
+            .iter()
+            .map(|(result, count)| (*result, *count))
+            .collect()
+    }
+    /// Names of the backends the proxy started with, and the separator.
+    #[cfg(feature = "metrics")]
+    pub fn startup_backends(&self) -> (Vec<String>, String) {
+        let names = backends(&self.0.startup)
+            .keys()
+            .map(|name| name.to_string())
+            .collect();
+        let separator = self.0.startup["proxy"]["separator"]
+            .as_str()
+            .unwrap_or("/")
+            .to_string();
+        (names, separator)
     }
     /// Record that an attempt read the file with `digest` (`None` when the
     /// file could not be read).

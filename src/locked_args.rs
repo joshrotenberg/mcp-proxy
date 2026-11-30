@@ -357,6 +357,7 @@ where
         if let McpRequest::CallTool(ref mut params) = req.inner
             && let Err(error) = enforce(&self.rules, &params.name, &mut params.arguments)
         {
+            crate::diagnostics::deny(&req.extensions, "locked_args");
             let id = req.id;
             return Box::pin(async move {
                 Ok(RouterResponse {

@@ -245,6 +245,7 @@ async fn watch_loop(
                 Ok(c) => c,
                 Err(e) => {
                     policy.record("invalid", false, false);
+                    policy.count_reload("invalid");
                     tracing::warn!(error = %e, "Failed to parse updated config, skipping reload");
                     continue;
                 }
@@ -253,6 +254,7 @@ async fn watch_loop(
             if let Err(error) = policy.check(&new_config) {
                 policy.record_rejected(crate::reload_policy::restart_reasons(&error));
                 policy.record("restart_required", false, true);
+                policy.count_reload("restart_required");
                 tracing::warn!(%error, "Unsupported live config change, skipping reload");
                 continue;
             }
@@ -351,6 +353,7 @@ async fn watch_loop(
             applied_revision = desired_revision;
             retry = None;
             policy.record("applied", true, false);
+            policy.count_reload("applied");
         } else {
             let delay = retry_delay(attempt);
             let next_retry_at = chrono::Utc::now()
@@ -375,6 +378,7 @@ async fn watch_loop(
                 attempt.saturating_add(1),
             ));
             policy.record("failed", false, false);
+            policy.count_reload("failed");
         }
         let failed = failed
             .into_iter()
@@ -462,7 +466,11 @@ async fn apply_backend(
                 .close_timeout(Duration::from_millis(100));
 
             proxy
-                .replace_backend(&backend.name, connections.wrap(transport))
+                .replace_backend_with_layer(
+                    &backend.name,
+                    connections.wrap(transport),
+                    crate::diagnostics::DynamicAttempts::new(&backend.name),
+                )
                 .await
                 .map_err(initialize)?;
         }
@@ -474,7 +482,11 @@ async fn apply_backend(
             let transport = crate::proxy::build_http_transport(url, backend);
 
             proxy
-                .replace_backend(&backend.name, connections.wrap(transport))
+                .replace_backend_with_layer(
+                    &backend.name,
+                    connections.wrap(transport),
+                    crate::diagnostics::DynamicAttempts::new(&backend.name),
+                )
                 .await
                 .map_err(initialize)?;
         }
@@ -493,7 +505,11 @@ async fn apply_backend(
             .map_err(|error| (FailureClass::Connect, error))?;
 
             proxy
-                .replace_backend(&backend.name, connections.wrap(transport))
+                .replace_backend_with_layer(
+                    &backend.name,
+                    connections.wrap(transport),
+                    crate::diagnostics::DynamicAttempts::new(&backend.name),
+                )
                 .await
                 .map_err(initialize)?;
         }

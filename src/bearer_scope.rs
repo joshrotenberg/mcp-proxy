@@ -295,6 +295,7 @@ where
             && !scope.is_tool_allowed(&params.name)
         {
             let tool_name = params.name.clone();
+            crate::diagnostics::deny(&req.extensions, "scoped_token");
             return Box::pin(async move {
                 Ok(RouterResponse {
                     id: request_id,

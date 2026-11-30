@@ -128,6 +128,7 @@ where
                 .map(|s| s.len())
                 .unwrap_or(0);
             if size > max_size {
+                crate::diagnostics::deny(&req.extensions, "argument_size");
                 return Box::pin(async move {
                     Ok(RouterResponse {
                         id: request_id,

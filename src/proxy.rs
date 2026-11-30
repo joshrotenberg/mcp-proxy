@@ -143,6 +143,10 @@ impl Proxy {
             discovery_catalog.as_ref(),
         )?;
         #[cfg(feature = "metrics")]
+        let call_metrics = metrics.clone();
+        #[cfg(feature = "metrics")]
+        let admin_metrics = metrics.clone();
+        #[cfg(feature = "metrics")]
         let service = if let Some(metrics) = metrics {
             BoxCloneService::new(crate::metrics::MetricsService::with_recorder(
                 service, metrics, &config,
@@ -156,11 +160,20 @@ impl Proxy {
             service
         };
 
+        // Outermost: every call gets a diagnostics record.
+        let service = BoxCloneService::new(crate::diagnostics::CallRecordService::new(
+            service,
+            #[cfg(feature = "metrics")]
+            call_metrics,
+        ));
+
         let (router, session_handle) =
             tower_mcp::transport::http::HttpTransport::from_service(service)
                 .bridge_extension::<crate::management::Identity>()
+                .bridge_extension::<crate::diagnostics::SessionFingerprint>()
                 .session_principal_resolver(crate::management::session_principal)
                 .into_router_with_handle();
+        let router = crate::diagnostics::session_fingerprints(router);
 
         // Inbound authentication (axum-level middleware)
         let transport = router.clone();
@@ -203,6 +216,8 @@ impl Proxy {
                 config.source_path.clone(),
                 cb_handles,
                 reload_policy.clone(),
+                #[cfg(feature = "metrics")]
+                admin_metrics,
             ),
         );
         if crate::management::admin_token(&config).is_some() {
@@ -481,17 +496,14 @@ struct BackendMiddlewareLayer {
     /// Tool classification: calls that must run once bypass retry and
     /// hedging. `None` replays every call.
     effects: Option<std::sync::Arc<crate::execution::BackendEffects>>,
+    /// Backend name and bounded metric label for call diagnostics.
+    backend: String,
+    label: String,
 }
 
 impl BackendMiddlewareLayer {
-    fn is_empty(&self) -> bool {
-        self.retry.is_none()
-            && self.hedge.is_none()
-            && self.stages.is_empty()
-            && self.outlier.is_none()
-    }
-
-    fn stage<L>(&mut self, layer: L)
+    /// `reason` names this stage when its error rejects a call.
+    fn stage<L>(&mut self, reason: &'static str, layer: L)
     where
         L: Layer<MwService> + Send + Sync + 'static,
         L::Service:
@@ -500,11 +512,12 @@ impl BackendMiddlewareLayer {
         <L::Service as tower::Service<RouterRequest>>::Future: Send + 'static,
     {
         self.stages.push(Box::new(move |inner| {
-            BoxCloneService::new(
+            BoxCloneService::new(crate::diagnostics::StageRejection::new(
                 layer
                     .layer(inner)
                     .map_err(|e| -> tower::BoxError { e.to_string().into() }),
-            )
+                reason,
+            ))
         }));
     }
 }
@@ -528,17 +541,26 @@ where
 
         // The transport: reaching it marks the request as dispatched, which
         // tells failover that the backend may have received it.
-        let base: InfallibleService = BoxCloneService::new(MarkProbe::new(base, Mark::Dispatched));
+        // Each call reaching it is one recorded backend attempt.
+        let base: InfallibleService = BoxCloneService::new(crate::diagnostics::DispatchService(
+            MarkProbe::new(base, Mark::Dispatched),
+        ));
 
         // Zone A: retry classifies responses over the Infallible base.
         // The hedge adapter promotes failed responses into a private Clone
         // error plane, then restores the original response after all failures.
+        // The stamps number retries and hedge copies for attempt records.
         let after_retry: InfallibleService = match &self.retry {
-            Some(retry) => BoxCloneService::new(retry.layer(base.clone())),
+            Some(retry) => {
+                BoxCloneService::new(retry.layer(crate::diagnostics::RetryStamp(base.clone())))
+            }
             None => base.clone(),
         };
         let replay: InfallibleService = match &self.hedge {
-            Some(hedge) => BoxCloneService::new(crate::outcome::hedged(after_retry, hedge)),
+            Some(hedge) => BoxCloneService::new(crate::outcome::hedged(
+                BoxCloneService::new(crate::diagnostics::HedgeStamp(after_retry)),
+                hedge,
+            )),
             None => after_retry,
         };
         // Calls that must run once skip retry and hedging entirely.
@@ -567,7 +589,12 @@ where
         };
         // Entering marks the request, so a response without a dispatch mark
         // is a rejection by this backend's own middleware.
-        BoxCloneService::new(MarkProbe::new(observed, Mark::Entered))
+        BoxCloneService::new(crate::diagnostics::EntryService::new(
+            MarkProbe::new(observed, Mark::Entered),
+            &self.backend,
+            &self.label,
+            self.outlier.is_some(),
+        ))
     }
 }
 
@@ -708,6 +735,8 @@ async fn build_mcp_proxy(
             effects: Some(std::sync::Arc::new(
                 crate::execution::BackendEffects::from_backend(backend),
             )),
+            backend: backend.name.clone(),
+            label: backend.name.clone(),
             ..Default::default()
         };
 
@@ -756,7 +785,10 @@ async fn build_mcp_proxy(
                 max = cc.max_concurrent,
                 "Applying concurrency limit"
             );
-            mw.stage(tower::limit::ConcurrencyLimitLayer::new(cc.max_concurrent));
+            mw.stage(
+                "concurrency",
+                tower::limit::ConcurrencyLimitLayer::new(cc.max_concurrent),
+            );
         }
 
         // Rate limit
@@ -772,7 +804,7 @@ async fn build_mcp_proxy(
                 .refresh_period(Duration::from_secs(rl.period_seconds))
                 .name(format!("{}-ratelimit", backend.name))
                 .build()?;
-            mw.stage(layer);
+            mw.stage("rate_limit", layer);
         }
 
         // Timeout
@@ -782,7 +814,10 @@ async fn build_mcp_proxy(
                 seconds = timeout.seconds,
                 "Applying timeout"
             );
-            mw.stage(TimeoutLayer::new(Duration::from_secs(timeout.seconds)));
+            mw.stage(
+                "timeout",
+                TimeoutLayer::new(Duration::from_secs(timeout.seconds)),
+            );
         }
 
         // Circuit breaker
@@ -795,7 +830,7 @@ async fn build_mcp_proxy(
             );
             let (layer, handle) = build_breaker_layer(cb, &backend.name)?;
             cb_handles.insert(backend.name.clone(), handle);
-            mw.stage(layer);
+            mw.stage("circuit_breaker", layer);
         }
 
         // Outlier detection (outermost -- observes errors after all other middleware)
@@ -817,9 +852,8 @@ async fn build_mcp_proxy(
             mw.outlier = Some(layer);
         }
 
-        if !mw.is_empty() {
-            builder = builder.backend_layer(mw);
-        }
+        // Always applied: it also records backend attempts.
+        builder = builder.backend_layer(mw);
     }
 
     let result = builder.build().await?;
@@ -917,7 +951,9 @@ fn invocation_policy(
                 scopes = ?required_scopes,
                 "Enabling OAuth required_scopes enforcement"
             );
-            service = BoxCloneService::new(tower::Layer::layer(&layer, service));
+            // The gate is tower-mcp's; record its denials from outside it.
+            let gated = tower::Layer::layer(&layer, crate::diagnostics::GatePassed(service));
+            service = BoxCloneService::new(crate::diagnostics::Gate::new(gated, "auth_scope"));
         }
     }
 
@@ -1278,6 +1314,27 @@ fn build_middleware_stack(
         admin_service,
     ));
 
+    // Global rate limit (protects the entire proxy; only access and audit
+    // records sit outside it)
+    if let Some(ref rl) = config.proxy.rate_limit {
+        tracing::info!(
+            requests = rl.requests,
+            period_seconds = rl.period_seconds,
+            "Applying global rate limit"
+        );
+        let layer = tower_resilience::ratelimiter::RateLimiterLayer::builder()
+            .limit_for_period(rl.requests)
+            .refresh_period(Duration::from_secs(rl.period_seconds))
+            .name("global-ratelimit")
+            .build()?;
+        let limited = tower::Layer::layer(&layer, service);
+        service = BoxCloneService::new(tower_mcp::CatchError::new(
+            crate::diagnostics::DenyOnError::new(limited, "global_rate_limit"),
+        ));
+    }
+
+    // Access and audit records sit outside the global rate limit, so calls
+    // it rejects are recorded too.
     // Structured access logging
     if config.observability.access_log.enabled {
         tracing::info!("Access logging enabled (target: mcp::access)");
@@ -1291,22 +1348,6 @@ fn build_middleware_stack(
     if config.observability.audit {
         tracing::info!("Audit logging enabled (target: mcp::audit)");
         service = BoxCloneService::new(crate::audit::AuditService::new(service));
-    }
-
-    // Global rate limit (outermost -- protects entire proxy)
-    if let Some(ref rl) = config.proxy.rate_limit {
-        tracing::info!(
-            requests = rl.requests,
-            period_seconds = rl.period_seconds,
-            "Applying global rate limit"
-        );
-        let layer = tower_resilience::ratelimiter::RateLimiterLayer::builder()
-            .limit_for_period(rl.requests)
-            .refresh_period(Duration::from_secs(rl.period_seconds))
-            .name("global-ratelimit")
-            .build()?;
-        let limited = tower::Layer::layer(&layer, service);
-        service = BoxCloneService::new(tower_mcp::CatchError::new(limited));
     }
 
     Ok((service, cache_handle))
@@ -1781,8 +1822,11 @@ mod middleware_stack_tests {
         slow.store(true, Ordering::SeqCst);
 
         let mut mw = BackendMiddlewareLayer::default();
-        mw.stage(TimeoutLayer::new(Duration::from_millis(10)));
-        mw.stage(test_breaker(4, Duration::from_millis(200), 2));
+        mw.stage("timeout", TimeoutLayer::new(Duration::from_millis(10)));
+        mw.stage(
+            "circuit_breaker",
+            test_breaker(4, Duration::from_millis(200), 2),
+        );
 
         let mut svc = mw.layer(backend);
 
@@ -1832,7 +1876,7 @@ mod middleware_stack_tests {
             retry: Some(crate::retry::build_retry_layer(&cfg, "test")),
             ..Default::default()
         };
-        mw.stage(TimeoutLayer::new(Duration::from_millis(500)));
+        mw.stage("timeout", TimeoutLayer::new(Duration::from_millis(500)));
 
         let mut svc = mw.layer(backend);
 
@@ -1845,12 +1889,128 @@ mod middleware_stack_tests {
         );
     }
 
+    async fn drive_recorded(
+        svc: &mut InfallibleService,
+    ) -> (RouterResponse, crate::diagnostics::CallRecord) {
+        let record = crate::diagnostics::CallRecord::for_test();
+        let mut request = req();
+        request.extensions.insert(record.clone());
+        let response = svc
+            .ready()
+            .await
+            .expect("infallible")
+            .call(request)
+            .await
+            .expect("infallible");
+        (response, record)
+    }
+
+    fn named(mut mw: BackendMiddlewareLayer) -> BackendMiddlewareLayer {
+        mw.backend = "api".into();
+        mw.label = "api".into();
+        mw
+    }
+
+    #[tokio::test]
+    async fn attempts_record_retries_with_their_outcomes() {
+        let (backend, _hits, _slow, fail) = FlakyBackend::new();
+        fail.store(2, Ordering::SeqCst);
+        let cfg = crate::config::RetryConfig {
+            max_retries: 3,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 5,
+            budget_percent: None,
+            min_retries_per_sec: 10,
+        };
+        let mut svc = named(BackendMiddlewareLayer {
+            retry: Some(crate::retry::build_retry_layer(&cfg, "test")),
+            ..Default::default()
+        })
+        .layer(backend);
+        let (response, record) = drive_recorded(&mut svc).await;
+        assert!(response.inner.is_ok());
+        let attempts = record.attempts();
+        let kinds: Vec<_> = attempts.iter().map(|a| a.kind).collect();
+        let outcomes: Vec<_> = attempts.iter().map(|a| a.outcome).collect();
+        assert_eq!(kinds, ["primary", "retry", "retry"]);
+        assert_eq!(outcomes, ["server_error", "server_error", "success"]);
+        assert!(attempts.iter().all(|a| a.backend == "api"));
+        let summary = record.summary();
+        assert_eq!(summary.attempts, 3);
+        assert_eq!(summary.served_by.as_deref(), Some("api"));
+        assert_eq!(summary.rejected_by, None);
+    }
+
+    #[tokio::test]
+    async fn attempts_name_the_local_limit_that_stopped_them() {
+        // A timeout drops the attempt in flight.
+        let (backend, _hits, slow, _fail) = FlakyBackend::new();
+        slow.store(true, Ordering::SeqCst);
+        let mut mw = named(BackendMiddlewareLayer::default());
+        mw.stage("timeout", TimeoutLayer::new(Duration::from_millis(10)));
+        let mut svc = mw.layer(backend);
+        let (response, record) = drive_recorded(&mut svc).await;
+        assert!(response.inner.is_err());
+        let attempts = record.attempts();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "timed_out");
+        assert_eq!(attempts[0].rejected_by, Some("timeout"));
+        assert_eq!(record.summary().rejected_by, Some("timeout"));
+
+        // Timeouts open the breaker, which then rejects before the transport.
+        let (backend, hits, slow, _fail) = FlakyBackend::new();
+        slow.store(true, Ordering::SeqCst);
+        let mut mw = named(BackendMiddlewareLayer::default());
+        mw.stage("timeout", TimeoutLayer::new(Duration::from_millis(10)));
+        mw.stage(
+            "circuit_breaker",
+            test_breaker(2, Duration::from_secs(60), 1),
+        );
+        let mut svc = mw.layer(backend);
+        for _ in 0..2 {
+            drive(&mut svc).await;
+        }
+        let before = hits.load(Ordering::SeqCst);
+        let (response, record) = drive_recorded(&mut svc).await;
+        assert!(response.inner.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), before, "the breaker is open");
+        let attempts = record.attempts();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, "rejected");
+        assert_eq!(attempts[0].rejected_by, Some("circuit_breaker"));
+        let summary = record.summary();
+        assert_eq!(summary.rejected_by, Some("circuit_breaker"));
+        assert_eq!(summary.served_by.as_deref(), Some("api"));
+    }
+
+    #[tokio::test]
+    async fn hedge_copies_are_recorded_and_losers_cancelled() {
+        let (backend, _hits, slow, _fail) = FlakyBackend::new();
+        slow.store(true, Ordering::SeqCst);
+        let hedge = tower_resilience::hedge::HedgeLayer::builder()
+            .delay(Duration::from_millis(5))
+            .max_hedged_attempts(2)
+            .build();
+        let mut svc = named(BackendMiddlewareLayer {
+            hedge: Some(hedge),
+            ..Default::default()
+        })
+        .layer(backend);
+        let (response, record) = drive_recorded(&mut svc).await;
+        assert!(response.inner.is_ok());
+        let attempts = record.attempts();
+        let mut kinds: Vec<_> = attempts.iter().map(|a| a.kind).collect();
+        kinds.sort();
+        assert_eq!(kinds, ["hedge", "primary"]);
+        assert!(attempts.iter().any(|a| a.outcome == "success"));
+        assert!(attempts.iter().any(|a| a.outcome == "cancelled"));
+    }
+
     /// The empty layer is the identity.
     #[tokio::test]
     async fn empty_middleware_layer_is_identity() {
         let (backend, hits, _slow, _fail) = FlakyBackend::new();
         let mw = BackendMiddlewareLayer::default();
-        assert!(mw.is_empty());
 
         let mut svc = mw.layer(backend);
         let resp = drive(&mut svc).await;
@@ -1875,8 +2035,8 @@ mod middleware_stack_tests {
         let (breaker, _handle) = build_breaker_layer(&cfg, "test").unwrap();
 
         let mut mw = BackendMiddlewareLayer::default();
-        mw.stage(TimeoutLayer::new(Duration::from_millis(10)));
-        mw.stage(breaker);
+        mw.stage("timeout", TimeoutLayer::new(Duration::from_millis(10)));
+        mw.stage("circuit_breaker", breaker);
 
         let mut svc = mw.layer(backend);
 

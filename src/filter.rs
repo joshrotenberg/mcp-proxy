@@ -189,6 +189,7 @@ where
         match &req.inner {
             McpRequest::CallTool(params) => {
                 if let Some(reason) = check_tool_denied(&filters, &params.name) {
+                    crate::diagnostics::deny(&req.extensions, "capability_filter");
                     return Box::pin(async move {
                         Ok(RouterResponse {
                             id: request_id,
@@ -199,6 +200,7 @@ where
             }
             McpRequest::ReadResource(params) => {
                 if let Some(reason) = check_resource_denied(&filters, &params.uri) {
+                    crate::diagnostics::deny(&req.extensions, "capability_filter");
                     return Box::pin(async move {
                         Ok(RouterResponse {
                             id: request_id,
@@ -209,6 +211,7 @@ where
             }
             McpRequest::GetPrompt(params) => {
                 if let Some(reason) = check_prompt_denied(&filters, &params.name) {
+                    crate::diagnostics::deny(&req.extensions, "capability_filter");
                     return Box::pin(async move {
                         Ok(RouterResponse {
                             id: request_id,

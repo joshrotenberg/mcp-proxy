@@ -198,6 +198,7 @@ fn clone_for_mirror(
     // request context: the client's cancellation and progress reporting
     // belong to the original call.
     let mut extensions = req.extensions.clone();
+    crate::diagnostics::set_kind(&mut extensions, "mirror");
     if extensions.contains::<tower_mcp::RequestContext>() {
         extensions.insert(tower_mcp::RequestContext::new(req.id.clone()));
     }
