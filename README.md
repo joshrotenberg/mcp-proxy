@@ -440,21 +440,80 @@ must enable the desired targets at INFO.
 Access records contain method, target, backend when identifiable, duration and
 status (`ok`/`error`) and a bounded `outcome`. Audit records contain method,
 request ID, target, duration, status, outcome, numeric error code and annotation
-hints when available. Audit status is `success`, `denied` for invalid-params or
-forbidden errors, or `error` for other failures. Tool results with `isError=true`
-are errors in access logs, audit logs and request counters.
+hints when available. Audit status is `success`, `denied` when a proxy control
+denied the call (or for other invalid-params or forbidden errors), or `error`
+for other failures. Tool results with `isError=true` are errors in access logs,
+audit logs and request counters. Both records also carry the call diagnostics
+described in [Explaining one call](#explaining-one-call).
 
 Arguments, credential headers, response bodies and free-form backend error
 messages are omitted. Request IDs and tool/resource/prompt identifiers remain
 logged fields. Records are emitted when the MCP service completes. HTTP
-authentication rejections occur before this middleware and are not included;
-these records do not yet attribute callers.
+authentication rejections occur before this middleware and are not included.
+Calls rejected by the global rate limit are included.
 
 Request spans use OTLP HTTP/protobuf (`http://localhost:4318/v1/traces` by
 default) and include HTTP authentication rejections. Configured proxies own
 independent metrics recorders; embedders can inject a shared recorder. See the
 [telemetry guide](https://docs.rs/mcp-proxy/latest/mcp_proxy/telemetry/index.html)
 for provider shutdown/flush, bounded namespace labels and embedding migration.
+
+### Explaining one call
+
+Every call gets a `call_id` that joins its audit record, access record,
+`mcp.request` span and backend attempt events. None of them contain arguments,
+response bodies, error messages, tokens or session ids.
+
+| Field | Records | Meaning |
+|---|---|---|
+| `call_id` | audit, access, span, attempts | Proxy-generated UUID for this call |
+| `principal` | audit, access | The caller: `mcp-proxy:bearer:<fingerprint>`, `mcp-proxy:scoped:<fingerprint>`, `mcp-proxy:management`, or the OAuth issuer and subject |
+| `session` | audit, access | A fingerprint of the MCP session id (16 hex characters), to group one session's calls |
+| `denied_by` | audit, access | The control that denied the call: `auth_scope`, `rbac`, `scoped_token`, `locked_args`, `argument_size`, `capability_filter`, `management` or `global_rate_limit` |
+| `served_by` | audit, access | The backend whose response the client got, after failover or canary routing |
+| `attempts` | audit | Backend attempts, excluding mirror copies |
+| `rejected_by` | audit | The local limit that stopped the last backend attempt: `circuit_breaker`, `rate_limit`, `concurrency`, `timeout` or `outlier` |
+| `cache` | audit | `hit`, `miss`, or `bypass` (a cached backend, but the call is not cacheable) |
+| `coalesced` | audit | The call joined another identical call in flight and shares its result |
+
+Each backend attempt is a `mcp::backend` event at DEBUG level (the CLI emits
+them with `log_level = "debug"`):
+
+| Field | Values |
+|---|---|
+| `backend` | Backend name |
+| `kind` | `primary`, `retry`, `hedge`, `failover`, `canary`, `mirror` |
+| `outcome` | An outcome class from the table below, or `rejected` (stopped before the transport), `timed_out` (dropped by the backend timeout), `cancelled` (a hedge copy that lost) |
+| `rejected_by` | For `rejected` and `timed_out`: the limit that stopped it |
+| `wait_ms` | Time from entering the backend's middleware to reaching its transport, including queueing and retry backoff |
+| `duration_ms` | Time for the attempt |
+
+To explain a call: find its audit record by time or `principal`. A denied call
+names the control in `denied_by`. A failed call has `outcome`, `error_code`,
+`rejected_by` and `served_by`; the `mcp::backend` events with the same
+`call_id` show each attempt. A slow call compares `duration_ms` with the
+attempts' `wait_ms` and `duration_ms`, and `cache` and `coalesced` show whether
+a backend ran at all.
+
+Metrics for the same questions across all calls use bounded labels only:
+
+| Metric | Labels |
+|---|---|
+| `mcp_proxy_backend_attempts_total` | `backend`, `kind`, `outcome` |
+| `mcp_proxy_backend_rejections_total` | `backend`, `reason` |
+| `mcp_proxy_denials_total` | `reason` |
+| `mcp_proxy_backend_healthy` (gauge) | `backend` |
+| `mcp_proxy_backend_health_checked_timestamp_seconds` (gauge) | `backend` |
+| `mcp_proxy_config_reloads_total` | `result` (`applied`, `failed`, `invalid`, `restart_required`) |
+| `mcp_proxy_config_failed_backends` (gauge) | none |
+
+`backend` is a startup backend name; backends added at runtime (watched file
+or admin API) share the label `_dynamic`, and the health gauges omit them, so
+the label set is fixed at startup. `mcp_proxy_backend_attempts_total` divided by
+`mcp_proxy_requests_total` for a namespace is the amplification from retries,
+hedges and failover. Health and reload series are set when `/admin/metrics` is
+scraped. `/admin/health` and `proxy/health_check` entries also report
+`age_seconds` since the last check.
 
 ### MCP outcome policy
 
