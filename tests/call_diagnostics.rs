@@ -4,10 +4,8 @@
 #[path = "support/http.rs"]
 mod http;
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -151,6 +149,8 @@ fn assert_private(logs: &Logs) {
     }
 }
 
+// Per-token scoping requires the oauth feature.
+#[cfg(feature = "oauth")]
 #[tokio::test]
 async fn denials_name_the_control_and_the_caller() {
     let (logs, _guard) = Logs::capture();
@@ -277,8 +277,12 @@ async fn failover_after_an_open_breaker_is_explained_by_one_call_id() {
     assert_private(&logs);
 }
 
+#[cfg(feature = "metrics")]
 #[tokio::test]
 async fn metrics_count_attempts_with_bounded_labels() {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
     let upstream = backend(Reply::Fail).await;
     let server = proxy(&format!(
         "[observability.metrics]\nenabled = true\n{}",
