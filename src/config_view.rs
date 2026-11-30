@@ -109,6 +109,11 @@ pub(crate) fn redacted_config_toml(config: &ProxyConfig) -> String {
         .unwrap_or_else(|| "# Redacted configuration unavailable\n".to_string())
 }
 
+/// The redacted projection of a serialized configuration, as JSON.
+pub(crate) fn redacted_value(config: &Value) -> Value {
+    project(config, "")
+}
+
 fn project(value: &Value, path: &str) -> Value {
     if PUBLIC_PATHS.contains(&path) {
         // A public leaf changing into a structured value also fails closed.

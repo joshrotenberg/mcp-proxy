@@ -1,7 +1,13 @@
-//! Admission and last-attempt status for the supported live-reload contract.
-use std::collections::{HashMap, HashSet};
+//! Admission, last-attempt status and the live backend set for the supported
+//! live-reload contract.
+//!
+//! Diagnostics built here never carry configuration values. Revisions are
+//! identified by the SHA-256 digest of the config file bytes, restart reasons
+//! by a code and a configuration path, and apply failures by a fixed class.
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -19,6 +25,65 @@ const CONNECTION_FIELDS: &[&str] = &[
 ];
 const RESTART: &str = "Restart required: this revision changes startup policy or a policy-bearing backend; active configuration retained";
 
+/// SHA-256 of `bytes`, hex encoded: the same value `sha256sum` prints for a file.
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Canonical JSON of a backend, used to detect connection changes.
+///
+/// Fingerprints contain credentials: compare them, never serialize them.
+pub(crate) fn config_fingerprint(backend: &BackendConfig) -> String {
+    let mut value = serde_json::to_value(backend).expect("backend object");
+    value.sort_all_objects();
+    serde_json::to_string(&value).expect("backend fingerprint")
+}
+
+/// Why a revision cannot be applied without a restart.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct RestartReason {
+    /// `global_changed`, `policy_backend_changed`,
+    /// `referenced_backend_changed` or `backend_policy_added`.
+    pub code: &'static str,
+    /// Configuration path, for example `proxy.rate_limit` or
+    /// `backends.api.retry`. Never a value.
+    pub path: String,
+}
+
+impl RestartReason {
+    fn new(code: &'static str, path: impl Into<String>) -> Self {
+        Self {
+            code,
+            path: path.into(),
+        }
+    }
+}
+
+/// A rejected revision; displays the generic restart message only.
+#[derive(Debug)]
+pub(crate) struct RestartRequired(pub Vec<RestartReason>);
+
+impl std::fmt::Display for RestartRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RESTART)
+    }
+}
+
+impl std::error::Error for RestartRequired {}
+
+/// The reasons carried by an admission error, empty for other errors.
+pub(crate) fn restart_reasons(error: &anyhow::Error) -> Vec<RestartReason> {
+    error
+        .downcast_ref::<RestartRequired>()
+        .map(|restart| restart.0.clone())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub(crate) struct ReloadStatus {
@@ -32,6 +97,111 @@ pub(crate) struct ReloadStatus {
     pub applied_revision: u64,
     /// Backends of the desired revision that failed to apply and are retried.
     pub failed_backends: Vec<String>,
+    /// SHA-256 of the config file the proxy started from; null without a file.
+    pub startup_digest: Option<String>,
+    /// SHA-256 of the newest admitted config file.
+    pub desired_digest: Option<String>,
+    /// SHA-256 of the newest config file whose backends all applied.
+    pub applied_digest: Option<String>,
+    /// SHA-256 of the file the last attempt read, including a rejected or
+    /// invalid one; null when it could not be read.
+    pub last_attempt_digest: Option<String>,
+    /// When the last reload attempt, retry or saved update ran.
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    /// When `applied_digest` was applied (startup counts).
+    pub applied_at: Option<DateTime<Utc>>,
+    /// Why the last rejected revision requires a restart; cleared when a
+    /// later revision is admitted.
+    pub restart_reasons: Vec<RestartReason>,
+}
+
+/// Where a live backend came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackendSource {
+    /// The startup configuration.
+    Startup,
+    /// Added or replaced by the watched config file.
+    File,
+    /// The admin API or the `proxy/add_backend` tool.
+    Admin,
+}
+
+/// Where applying a backend failed. Error messages are never reported:
+/// transport errors can quote URLs, commands and header values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum FailureClass {
+    /// The backend definition cannot be built (missing field or feature).
+    Config,
+    /// The stdio command could not be started.
+    Spawn,
+    /// The WebSocket connection could not be opened.
+    Connect,
+    /// MCP initialization failed; for HTTP this includes connection errors.
+    Initialize,
+}
+
+/// A desired change to a backend that has not applied yet.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct PendingUpdate {
+    pub error: FailureClass,
+    /// Failed attempts for this revision.
+    pub attempts: u32,
+    pub next_retry_at: DateTime<Utc>,
+}
+
+/// One backend of the live set.
+#[derive(Clone, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct LiveBackend {
+    pub name: String,
+    pub transport: String,
+    pub source: BackendSource,
+    /// The backend carries startup policy or is a routing or composite
+    /// target, so changing it requires a restart.
+    pub restart_to_change: bool,
+    /// `active` when the backend is registered, `missing` when the watched
+    /// file declares it but it has never applied.
+    pub state: &'static str,
+    /// Set while the desired revision of this backend has not applied. An
+    /// `active` backend with a pending update is still the previous one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_update: Option<PendingUpdate>,
+    #[serde(skip)]
+    fingerprint: Option<String>,
+}
+
+/// What a revision would change in the live backend set.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct BackendChanges {
+    pub added: Vec<String>,
+    /// Startup and file backends the revision no longer declares. Backends
+    /// added through the admin API are outside the file and are kept.
+    pub removed: Vec<String>,
+    /// A connection field changed. Which one is not reported.
+    pub replaced: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+
+/// The live configuration: frozen startup policy plus the live backend set.
+#[derive(Clone, Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub(crate) struct EffectiveConfig {
+    pub startup_digest: Option<String>,
+    pub applied_digest: Option<String>,
+    /// The redacted startup configuration, with the same allowlist as
+    /// `/admin/config`. Startup policy cannot change without a restart, so
+    /// this is the live policy. Its `backends` lists startup backends only;
+    /// see `backends` for the live set.
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub policy: Value,
+    /// Backends that are registered or that the watched file declares.
+    pub backends: Vec<LiveBackend>,
 }
 
 struct Inner {
@@ -40,6 +210,7 @@ struct Inner {
     connections: crate::lifecycle::Connections,
     plain_policy: Value,
     status: Mutex<ReloadStatus>,
+    live: Mutex<BTreeMap<String, LiveBackend>>,
     // Backend names declared by the newest admitted file revision. While the
     // watcher is active, only the file may change them.
     file_names: Mutex<HashSet<String>>,
@@ -68,6 +239,30 @@ fn backends(config: &Value) -> HashMap<&str, &Value> {
         .map(|backend| (backend["name"].as_str().expect("backend name"), backend))
         .collect()
 }
+fn keys<'a>(a: Option<&'a Value>, b: Option<&'a Value>) -> BTreeSet<&'a str> {
+    [a, b]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|object| object.keys().map(String::as_str))
+        .collect()
+}
+/// Fields that differ between two backend projections, as `backends.{name}.{field}`.
+fn field_paths(name: &str, a: Option<&Value>, b: Option<&Value>) -> Vec<String> {
+    let paths: Vec<String> = keys(a, b)
+        .into_iter()
+        .filter(|field| a.and_then(|a| a.get(*field)) != b.and_then(|b| b.get(*field)))
+        .map(|field| format!("backends.{name}.{field}"))
+        .collect();
+    if paths.is_empty() {
+        vec![format!("backends.{name}")]
+    } else {
+        paths
+    }
+}
+fn now() -> DateTime<Utc> {
+    Utc::now()
+}
 
 impl ReloadPolicy {
     pub fn new(config: &ProxyConfig) -> Self {
@@ -77,7 +272,14 @@ impl ReloadPolicy {
         let mut startup = serde_json::to_value(config).expect("serializable config");
         startup.sort_all_objects();
         let file_names = config.backends.iter().map(|b| b.name.clone()).collect();
-        Self(Arc::new(Inner {
+        // Read once at construction, right after the file was loaded. A later
+        // edit is picked up by the watcher's first pass.
+        let startup_digest = config
+            .source_path
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .map(|bytes| digest(&bytes));
+        let policy = Self(Arc::new(Inner {
             startup,
             connections: crate::lifecycle::Connections::new(),
             plain_policy: policy_projection(
@@ -91,10 +293,36 @@ impl ReloadPolicy {
                 desired_revision: 0,
                 applied_revision: 0,
                 failed_backends: Vec::new(),
+                desired_digest: startup_digest.clone(),
+                applied_digest: startup_digest.clone(),
+                last_attempt_digest: startup_digest.clone(),
+                startup_digest,
+                last_attempt_at: None,
+                applied_at: Some(now()),
+                restart_reasons: Vec::new(),
             }),
+            live: Mutex::new(BTreeMap::new()),
             file_names: Mutex::new(file_names),
             mutations: tokio::sync::Mutex::new(()),
-        }))
+        }));
+        let live = config
+            .backends
+            .iter()
+            .map(|backend| {
+                let entry = LiveBackend {
+                    name: backend.name.clone(),
+                    transport: transport_name(backend),
+                    source: BackendSource::Startup,
+                    restart_to_change: !policy.backend_reasons(&backend.name).is_empty(),
+                    state: "active",
+                    pending_update: None,
+                    fingerprint: Some(config_fingerprint(backend)),
+                };
+                (backend.name.clone(), entry)
+            })
+            .collect();
+        *policy.0.live.lock().expect("live backends") = live;
+        policy
     }
     pub fn connections(&self) -> &crate::lifecycle::Connections {
         &self.0.connections
@@ -123,6 +351,31 @@ impl ReloadPolicy {
     pub fn status(&self) -> ReloadStatus {
         self.0.status.lock().expect("reload status").clone()
     }
+    /// The redacted startup policy. It is the live policy: it cannot change
+    /// without a restart.
+    pub fn policy_view(&self) -> Value {
+        crate::config_view::redacted_value(&self.0.startup)
+    }
+    /// The live configuration: frozen startup policy and live backends.
+    pub fn effective(&self) -> EffectiveConfig {
+        let status = self.status();
+        EffectiveConfig {
+            startup_digest: status.startup_digest,
+            applied_digest: status.applied_digest,
+            policy: self.policy_view(),
+            backends: self.live_backends(),
+        }
+    }
+    /// The live backend set, sorted by name.
+    pub fn live_backends(&self) -> Vec<LiveBackend> {
+        self.0
+            .live
+            .lock()
+            .expect("live backends")
+            .values()
+            .cloned()
+            .collect()
+    }
     pub fn started(&self) {
         self.0.status.lock().expect("reload status").watcher_active = true;
     }
@@ -137,12 +390,120 @@ impl ReloadPolicy {
         status.applied = applied;
         status.restart_required = restart_required;
     }
+    /// Record that an attempt read the file with `digest` (`None` when the
+    /// file could not be read).
+    pub fn record_attempt(&self, digest: Option<String>) {
+        let mut status = self.0.status.lock().expect("reload status");
+        status.last_attempt_digest = digest;
+        status.last_attempt_at = Some(now());
+    }
+    /// Record a retry pass of the desired revision.
+    pub fn record_retry(&self) {
+        self.0.status.lock().expect("reload status").last_attempt_at = Some(now());
+    }
+    /// Record why the last attempted revision requires a restart.
+    pub fn record_rejected(&self, reasons: Vec<RestartReason>) {
+        self.0.status.lock().expect("reload status").restart_reasons = reasons;
+    }
+    /// Record an admitted revision: it becomes the desired one.
+    pub fn record_admitted(&self, digest: Option<String>) {
+        let mut status = self.0.status.lock().expect("reload status");
+        status.desired_digest = digest;
+        status.restart_reasons.clear();
+    }
     /// Record which revision the watcher wants and which it has fully applied.
     pub fn record_revisions(&self, desired: u64, applied: u64, failed: Vec<String>) {
         let mut status = self.0.status.lock().expect("reload status");
+        if failed.is_empty() && status.applied_digest != status.desired_digest {
+            status.applied_digest = status.desired_digest.clone();
+            status.applied_at = Some(now());
+        }
         status.desired_revision = desired;
         status.applied_revision = applied;
         status.failed_backends = failed;
+    }
+    /// A backend now serves under `name`, from `source`.
+    pub fn backend_active(&self, backend: &BackendConfig, source: BackendSource) {
+        let entry = LiveBackend {
+            name: backend.name.clone(),
+            transport: transport_name(backend),
+            source,
+            restart_to_change: !self.backend_reasons(&backend.name).is_empty(),
+            state: "active",
+            pending_update: None,
+            fingerprint: Some(config_fingerprint(backend)),
+        };
+        self.0
+            .live
+            .lock()
+            .expect("live backends")
+            .insert(backend.name.clone(), entry);
+    }
+    /// The backend under `name` was removed.
+    pub fn backend_removed(&self, name: &str) {
+        self.0.live.lock().expect("live backends").remove(name);
+    }
+    /// The desired revision of `backend` failed to apply and will be retried.
+    pub fn backend_failed(&self, backend: &BackendConfig, update: PendingUpdate) {
+        let mut live = self.0.live.lock().expect("live backends");
+        let entry = live
+            .entry(backend.name.clone())
+            .or_insert_with(|| LiveBackend {
+                name: backend.name.clone(),
+                transport: transport_name(backend),
+                source: BackendSource::File,
+                restart_to_change: false,
+                state: "missing",
+                pending_update: None,
+                fingerprint: None,
+            });
+        entry.pending_update = Some(update);
+    }
+    /// Drop pending updates, and never-applied entries, that the file no
+    /// longer declares.
+    pub fn retain_desired(&self, desired: &HashMap<String, String>) {
+        let mut live = self.0.live.lock().expect("live backends");
+        live.retain(|name, entry| entry.state == "active" || desired.contains_key(name));
+        for (name, entry) in live.iter_mut() {
+            if !desired.contains_key(name) {
+                entry.pending_update = None;
+            }
+        }
+    }
+    /// What `desired` would change in the live backend set.
+    pub fn changes(&self, desired: &ProxyConfig) -> BackendChanges {
+        let live = self.0.live.lock().expect("live backends");
+        let mut changes = BackendChanges::default();
+        let mut declared = HashSet::new();
+        for backend in &desired.backends {
+            declared.insert(backend.name.as_str());
+            let fingerprint = config_fingerprint(backend);
+            match live.get(&backend.name) {
+                Some(entry) if entry.state == "active" => {
+                    if entry.fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                        changes.unchanged.push(backend.name.clone());
+                    } else {
+                        changes.replaced.push(backend.name.clone());
+                    }
+                }
+                _ => changes.added.push(backend.name.clone()),
+            }
+        }
+        changes.removed = live
+            .values()
+            .filter(|entry| entry.state == "active" && entry.source != BackendSource::Admin)
+            .filter(|entry| !declared.contains(entry.name.as_str()))
+            .map(|entry| entry.name.clone())
+            .collect();
+        for list in [
+            &mut changes.added,
+            &mut changes.removed,
+            &mut changes.replaced,
+            &mut changes.unchanged,
+        ] {
+            list.sort();
+        }
+        changes
     }
     /// Wait for exclusive access to backend membership changes.
     ///
@@ -179,8 +540,10 @@ impl ReloadPolicy {
             })
             .collect()
     }
-    /// Protected backends must retain their startup services, handles and fleet state.
-    pub fn check_backend_change(&self, name: &str) -> anyhow::Result<()> {
+    /// Why changing or removing the startup backend `name` requires a restart.
+    ///
+    /// `desired` is the backend's new definition, `None` when it is removed.
+    fn change_reasons(&self, name: &str, desired: Option<&Value>) -> Vec<RestartReason> {
         // A plain backend can still be the target of startup routing/composites.
         let referenced = backends(&self.0.startup).values().any(|backend| {
             ["mirror_of", "failover_for", "canary_of"]
@@ -205,42 +568,119 @@ impl ReloadPolicy {
                     .iter()
                     .any(|tool| tool.as_str().is_some_and(|tool| tool.starts_with(&prefix)))
             });
+        let mut reasons = Vec::new();
         if referenced || composite_target {
-            anyhow::bail!(RESTART);
+            reasons.push(RestartReason::new(
+                "referenced_backend_changed",
+                format!("backends.{name}"),
+            ));
         }
-        if let Some(backend) = backends(&self.0.startup).get(name)
-            && policy_projection((*backend).clone()) != self.0.plain_policy
-        {
-            anyhow::bail!(RESTART);
+        if let Some(backend) = backends(&self.0.startup).get(name) {
+            let old = policy_projection((*backend).clone());
+            if old != self.0.plain_policy {
+                let new = desired.map(|backend| policy_projection(backend.clone()));
+                let paths = match &new {
+                    // Only policy fields count; a connection edit of a
+                    // policy-bearing backend still names the backend.
+                    Some(new) if new != &old => field_paths(name, Some(&old), Some(new)),
+                    _ => vec![format!("backends.{name}")],
+                };
+                reasons.extend(
+                    paths
+                        .into_iter()
+                        .map(|path| RestartReason::new("policy_backend_changed", path)),
+                );
+            }
         }
-        Ok(())
+        reasons
     }
-    pub fn check(&self, desired: &ProxyConfig) -> anyhow::Result<()> {
+    fn backend_reasons(&self, name: &str) -> Vec<RestartReason> {
+        let current = backends(&self.0.startup).get(name).map(|b| (*b).clone());
+        // Any change to a protected backend counts; pass its own definition
+        // so only the protection itself is reported.
+        self.change_reasons(name, current.as_ref())
+    }
+    /// Protected backends must retain their startup services, handles and fleet state.
+    pub fn check_backend_change(&self, name: &str) -> anyhow::Result<()> {
+        let reasons = self.backend_reasons(name);
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(RestartRequired(reasons).into())
+        }
+    }
+    /// Every reason `desired` requires a restart, sorted; empty when it can
+    /// be applied live.
+    pub fn reasons(&self, desired: &ProxyConfig) -> Vec<RestartReason> {
         let desired = serde_json::to_value(desired).expect("serializable config");
-        let mut startup_global = self.0.startup.clone();
-        let mut desired_global = desired.clone();
-        startup_global.as_object_mut().unwrap().remove("backends");
-        desired_global.as_object_mut().unwrap().remove("backends");
-        if startup_global != desired_global {
-            anyhow::bail!(RESTART);
+        let mut reasons = BTreeSet::new();
+        for section in keys(Some(&self.0.startup), Some(&desired)) {
+            if section == "backends" {
+                continue;
+            }
+            let (old, new) = (self.0.startup.get(section), desired.get(section));
+            if old == new {
+                continue;
+            }
+            match (old, new) {
+                (Some(Value::Object(_)), Some(Value::Object(_))) => {
+                    for field in keys(old, new) {
+                        if old.and_then(|o| o.get(field)) != new.and_then(|n| n.get(field)) {
+                            reasons.insert(RestartReason::new(
+                                "global_changed",
+                                format!("{section}.{field}"),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    reasons.insert(RestartReason::new("global_changed", section));
+                }
+            }
         }
         let old = backends(&self.0.startup);
         let new = backends(&desired);
         for (name, backend) in &old {
-            if new.get(name).copied() != Some(*backend) {
-                self.check_backend_change(name)?;
+            let replacement = new.get(name).copied();
+            if replacement != Some(*backend) {
+                reasons.extend(self.change_reasons(name, replacement));
             }
         }
-        for (name, backend) in new {
-            if old.get(name).copied() != Some(backend) {
-                self.check_backend_change(name)?;
-                if policy_projection(backend.clone()) != self.0.plain_policy {
-                    anyhow::bail!(RESTART);
+        for (name, backend) in &new {
+            if old.get(name).copied() != Some(*backend) {
+                if !old.contains_key(name) {
+                    reasons.extend(self.change_reasons(name, Some(backend)));
+                }
+                let projection = policy_projection((*backend).clone());
+                let protected = old.get(name).is_some_and(|startup| {
+                    policy_projection((*startup).clone()) != self.0.plain_policy
+                });
+                if projection != self.0.plain_policy && !protected {
+                    reasons.extend(
+                        field_paths(name, Some(&self.0.plain_policy), Some(&projection))
+                            .into_iter()
+                            .map(|path| RestartReason::new("backend_policy_added", path)),
+                    );
                 }
             }
         }
-        Ok(())
+        reasons.into_iter().collect()
     }
+    pub fn check(&self, desired: &ProxyConfig) -> anyhow::Result<()> {
+        let reasons = self.reasons(desired);
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(RestartRequired(reasons).into())
+        }
+    }
+}
+
+fn transport_name(backend: &BackendConfig) -> String {
+    serde_json::to_value(&backend.transport)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
 }
 
 #[cfg(test)]

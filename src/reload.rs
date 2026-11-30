@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::reload_policy::ReloadPolicy;
+use crate::reload_policy::{
+    BackendSource, FailureClass, PendingUpdate, ReloadPolicy, config_fingerprint,
+};
 use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
 use tokio::process::Command;
 use tower_mcp::proxy::McpProxy;
@@ -97,7 +99,9 @@ pub fn spawn_config_watcher_with_schemas(
         String,
     )>,
 ) -> ConfigWatcher {
-    let policy = load_runtime_config(&config_path).map(|config| ReloadPolicy::new(&config));
+    let policy = load_runtime_config(&config_path)
+        .1
+        .map(|config| ReloadPolicy::new(&config));
     spawn_config_watcher_with_policy(
         config_path,
         proxy,
@@ -231,10 +235,13 @@ async fn watch_loop(
 
         let attempt = if retrying {
             tracing::info!("Retrying backends that failed to apply");
+            policy.record_retry();
             retry.map_or(0, |(_, attempt)| attempt)
         } else {
             tracing::info!("Config file changed, reloading backends");
-            let new_config = match load_runtime_config(&config_path) {
+            let (digest, loaded) = load_runtime_config(&config_path);
+            policy.record_attempt(digest.clone());
+            let new_config = match loaded {
                 Ok(c) => c,
                 Err(e) => {
                     policy.record("invalid", false, false);
@@ -244,10 +251,12 @@ async fn watch_loop(
             };
 
             if let Err(error) = policy.check(&new_config) {
+                policy.record_rejected(crate::reload_policy::restart_reasons(&error));
                 policy.record("restart_required", false, true);
                 tracing::warn!(%error, "Unsupported live config change, skipping reload");
                 continue;
             }
+            policy.record_admitted(digest);
             let fingerprints: HashMap<String, String> = new_config
                 .backends
                 .iter()
@@ -265,6 +274,7 @@ async fn watch_loop(
 
         let guard = policy.lock_mutations().await;
         policy.set_file_names(desired.keys().cloned());
+        policy.retain_desired(&desired);
         let mut changed = false;
         let mut failed = Vec::new();
 
@@ -282,6 +292,7 @@ async fn watch_loop(
                 tracing::warn!(backend = %name, "Backend not found for removal");
             }
             applied.remove(&name);
+            policy.backend_removed(&name);
             changed = true;
         }
 
@@ -304,6 +315,7 @@ async fn watch_loop(
             match apply_backend(&proxy, backend, &connections).await {
                 Ok(()) => {
                     applied.insert(backend.name.clone(), fingerprint.clone());
+                    policy.backend_active(backend, BackendSource::File);
                     changed = true;
                     if replacing {
                         tracing::info!(backend = %backend.name, "Backend replaced");
@@ -311,8 +323,8 @@ async fn watch_loop(
                         tracing::info!(backend = %backend.name, "Backend added via hot reload");
                     }
                 }
-                Err(e) => {
-                    failed.push(backend.name.clone());
+                Err((class, e)) => {
+                    failed.push((backend, class));
                     tracing::error!(
                         backend = %backend.name,
                         error = %e,
@@ -341,6 +353,18 @@ async fn watch_loop(
             policy.record("applied", true, false);
         } else {
             let delay = retry_delay(attempt);
+            let next_retry_at = chrono::Utc::now()
+                + chrono::Duration::from_std(delay).unwrap_or(chrono::Duration::MAX);
+            for (backend, class) in &failed {
+                policy.backend_failed(
+                    backend,
+                    PendingUpdate {
+                        error: *class,
+                        attempts: attempt.saturating_add(1),
+                        next_retry_at,
+                    },
+                );
+            }
             tracing::warn!(
                 failed = ?failed,
                 retry_in_ms = delay.as_millis() as u64,
@@ -352,6 +376,10 @@ async fn watch_loop(
             ));
             policy.record("failed", false, false);
         }
+        let failed = failed
+            .into_iter()
+            .map(|(backend, _)| backend.name.clone())
+            .collect();
         policy.record_revisions(desired_revision, applied_revision, failed);
     }
 }
@@ -375,18 +403,28 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 }
 
 // Resolve and validate the entire revision before any backend mutation.
-fn load_runtime_config(path: &std::path::Path) -> anyhow::Result<ProxyConfig> {
-    let mut config = ProxyConfig::load(path)?;
-    config.prepare()?;
-    Ok(config)
-}
-
-/// Generate a fingerprint for a backend config to detect changes.
-/// Uses canonical JSON serialization for a stable, content-based comparison.
-fn config_fingerprint(backend: &BackendConfig) -> String {
-    let mut value = serde_json::to_value(backend).expect("backend object");
-    value.sort_all_objects();
-    serde_json::to_string(&value).expect("backend fingerprint")
+//
+// Returns the digest of the bytes that were parsed (`None` when the file
+// could not be read) alongside the result, so status names the exact file.
+fn load_runtime_config(path: &std::path::Path) -> (Option<String>, anyhow::Result<ProxyConfig>) {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (
+                None,
+                Err(anyhow::Error::new(error).context(format!("reading {}", path.display()))),
+            );
+        }
+    };
+    let digest = crate::reload_policy::digest(&bytes);
+    let config = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow::anyhow!("{} is not valid UTF-8", path.display()))
+        .and_then(|content| ProxyConfig::load_content(path, content))
+        .and_then(|mut config| {
+            config.prepare()?;
+            Ok(config)
+        });
+    (Some(digest), config)
 }
 
 /// Connect, initialize and publish an admitted policy-free backend using
@@ -398,14 +436,18 @@ async fn apply_backend(
     proxy: &McpProxy,
     backend: &BackendConfig,
     connections: &crate::lifecycle::Connections,
-) -> anyhow::Result<()> {
+) -> Result<(), (FailureClass, anyhow::Error)> {
+    let config = |error: anyhow::Error| (FailureClass::Config, error);
+    let initialize = |error: tower_mcp::proxy::AddBackendError| {
+        (FailureClass::Initialize, anyhow::anyhow!("{}", error))
+    };
     // Admission rejects every policy-bearing backend before any mutation.
     match backend.transport {
         TransportType::Stdio => {
             let command = backend
                 .command
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("stdio backend requires 'command'"))?;
+                .ok_or_else(|| config(anyhow::anyhow!("stdio backend requires 'command'")))?;
             let args: Vec<&str> = backend.args.iter().map(|s| s.as_str()).collect();
 
             let mut cmd = Command::new(command);
@@ -415,50 +457,52 @@ async fn apply_backend(
             }
 
             let transport = tower_mcp::client::StdioClientTransport::spawn_command(&mut cmd)
-                .await?
+                .await
+                .map_err(|error| (FailureClass::Spawn, anyhow::Error::from(error)))?
                 .close_timeout(Duration::from_millis(100));
 
             proxy
                 .replace_backend(&backend.name, connections.wrap(transport))
                 .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+                .map_err(initialize)?;
         }
         TransportType::Http => {
             let url = backend
                 .url
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("http backend requires 'url'"))?;
+                .ok_or_else(|| config(anyhow::anyhow!("http backend requires 'url'")))?;
             let transport = crate::proxy::build_http_transport(url, backend);
 
             proxy
                 .replace_backend(&backend.name, connections.wrap(transport))
                 .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+                .map_err(initialize)?;
         }
         #[cfg(feature = "websocket")]
         TransportType::Websocket => {
             let url = backend
                 .url
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("websocket backend requires 'url'"))?;
+                .ok_or_else(|| config(anyhow::anyhow!("websocket backend requires 'url'")))?;
             let transport = crate::ws_transport::WebSocketClientTransport::connect_with_headers(
                 url,
                 backend.bearer_token.as_deref(),
                 &backend.headers,
             )
-            .await?;
+            .await
+            .map_err(|error| (FailureClass::Connect, error))?;
 
             proxy
                 .replace_backend(&backend.name, connections.wrap(transport))
                 .await
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+                .map_err(initialize)?;
         }
         #[cfg(not(feature = "websocket"))]
         TransportType::Websocket => {
-            anyhow::bail!(
+            return Err(config(anyhow::anyhow!(
                 "WebSocket transport requires the 'websocket' feature. \
                  Rebuild with: cargo install mcp-proxy --features websocket"
-            );
+            )));
         }
     }
 
