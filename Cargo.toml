@@ -39,8 +39,8 @@ protocol-2026-07-28 = ["tower-mcp/protocol-2026-07-28"]
 [dependencies]
 sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
-tower-mcp = { version = "0.27.0", features = ["http", "http-client", "proxy"] }
-tower-mcp-types = "0.27.0"
+tower-mcp = { version = "0.29.0", features = ["http", "http-client", "proxy"] }
+tower-mcp-types = "0.29.0"
 axum = "0.8"
 # 1.12 fixes stale HTTP/1 readiness handing a live SSE connection to another request.
 hyper = { version = "1.12", features = ["server", "client", "http1", "http2"] }
@@ -78,17 +78,17 @@ jpx-engine = { version = "0.4.0", optional = true }
 reqwest = { version = "0.13", features = ["json", "form"], optional = true }
 yaml_serde = { version = "0.10.7", optional = true }
 redis = { version = "1", features = ["tokio-comp"], optional = true }
-rusqlite = { version = "0.42", features = ["bundled"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 prost = "0.14"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 tokio = { version = "1", features = ["test-util"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { version = "0.13", features = ["json"] }
 tokio-stream = "0.1"
 tower-resilience-chaos = "0.14"
-tower-mcp = { version = "0.27.0", features = ["http", "http-client", "proxy", "websocket", "dynamic-tools"] }
+tower-mcp = { version = "0.29.0", features = ["http", "http-client", "proxy", "websocket", "dynamic-tools"] }
 futures-util = "0.3"
 docker-wrapper = { version = "0.11.1", features = ["testing", "templates"] }
 tempfile = "3"
