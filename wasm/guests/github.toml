@@ -1,0 +1,16 @@
+# What github.js may do: call the GitHub API, and nothing else.
+[http]
+allow = ["https://api.github.com"]
+
+[[http.inject]]
+origin = "https://api.github.com"
+header = "user-agent"
+value = "mcp-proxy"
+
+# For private repositories and a higher rate limit. The proxy reads the token
+# from its own environment and refuses to start without it.
+#
+# [[http.inject]]
+# origin = "https://api.github.com"
+# header = "authorization"
+# value = { from_env = "GITHUB_TOKEN", prefix = "Bearer " }

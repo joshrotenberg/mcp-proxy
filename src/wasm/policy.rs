@@ -26,7 +26,7 @@
 //! [[http.inject]]
 //! origin = "https://api.example.com"
 //! header = "authorization"
-//! value = { from_env = "EXAMPLE_TOKEN" }
+//! value = { from_env = "EXAMPLE_TOKEN", prefix = "Bearer " }
 //!
 //! [env]
 //! UNITS = "metric"
@@ -107,14 +107,24 @@ struct InjectFile {
 #[serde(untagged)]
 enum Secret {
     Literal(String),
-    FromEnv { from_env: String },
+    FromEnv(FromEnv),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FromEnv {
+    from_env: String,
+    /// Put before the variable's value, e.g. `"Bearer "`.
+    #[serde(default)]
+    prefix: String,
 }
 
 impl Secret {
     fn resolve(self) -> Result<String> {
         match self {
             Self::Literal(value) => Ok(value),
-            Self::FromEnv { from_env } => std::env::var(&from_env)
+            Self::FromEnv(FromEnv { from_env, prefix }) => std::env::var(&from_env)
+                .map(|value| prefix + &value)
                 .with_context(|| format!("host environment variable {from_env} is not set")),
         }
     }
@@ -548,6 +558,20 @@ mod tests {
 
     fn uri(s: &str) -> Uri {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_value_from_the_environment_takes_a_prefix() {
+        // Cargo sets CARGO_PKG_NAME when it runs tests.
+        let parse = |value: &str| {
+            let policy = format!("[env]\nTOKEN = {value}\n");
+            Policy::parse(&policy, Path::new("."), &Limits::default())
+        };
+        let policy = parse(r#"{ from_env = "CARGO_PKG_NAME", prefix = "Bearer " }"#).unwrap();
+        assert_eq!(policy.env, [("TOKEN".into(), "Bearer mcp-proxy".into())]);
+        let policy = parse(r#"{ from_env = "CARGO_PKG_NAME" }"#).unwrap();
+        assert_eq!(policy.env, [("TOKEN".into(), "mcp-proxy".into())]);
+        assert!(parse(r#"{ from_env = "CARGO_PKG_NAME", prefx = "Bearer " }"#).is_err());
     }
 
     #[test]

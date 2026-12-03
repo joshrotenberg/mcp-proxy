@@ -165,6 +165,8 @@ interface resources {
 interface script {
   /// The script's source text.
   source: func() -> string;
+  /// The environment variables the script's policy grants.
+  env: func() -> list<tuple<string, string>>;
   /// The runtime reports why the script failed to load, then traps.
   load-error: func(message: string);
 }

@@ -1,0 +1,16 @@
+# Sandboxed guests served in-process. Needs the `wasm` feature and the JS
+# runtime (cd wasm/js-runtime && npm install && npm run build).
+[proxy]
+name = "wasm-guests"
+
+[proxy.listen]
+host = "127.0.0.1"
+port = 8080
+
+[[backends]]
+name = "guests"
+transport = "wasm"
+
+[backends.wasm]
+dir = "../wasm/guests"
+js_runtime = "../wasm/js-runtime/runtime.wasm"
