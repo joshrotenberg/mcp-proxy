@@ -131,6 +131,10 @@ impl mcp::guest::script::Host for CallState {
         self.script.as_deref().unwrap_or_default().to_string()
     }
 
+    async fn env(&mut self) -> Vec<(String, String)> {
+        self.hooks.policy.env.clone()
+    }
+
     async fn load_error(&mut self, message: String) {
         self.load_error = Some(message);
     }

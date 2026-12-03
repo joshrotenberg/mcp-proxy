@@ -269,6 +269,117 @@ async fn wasm_backend_runs_js_scripts() {
     server.stop().await;
 }
 
+/// The example guest in `wasm/guests/github.js`, against a stand-in for the
+/// GitHub API. Opt-in like `wasm_backend_runs_js_scripts`.
+#[tokio::test]
+async fn github_guest_reads_issues() {
+    let Some(runtime) = std::env::var_os("MCP_PROXY_WASM_JS_RUNTIME") else {
+        eprintln!("skipped: MCP_PROXY_WASM_JS_RUNTIME is not set");
+        return;
+    };
+    let issue = json!({
+        "number": 1, "title": "It breaks", "state": "open", "user": {"login": "ada"},
+        "labels": [{"name": "bug"}], "comments": 1, "updated_at": "2026-12-03T00:00:00Z",
+        "html_url": "https://github.com/o/r/issues/1", "body": "Steps",
+    });
+    let comments = json!([{"user": null, "created_at": "2026-12-03T01:00:00Z", "body": "Same"}]);
+    let found = json!({"total_count": 1, "items": [issue.clone()]});
+    let api = axum::Router::new()
+        .route(
+            "/search/issues",
+            axum::routing::get(|| async { axum::Json(found) }),
+        )
+        .route(
+            "/repos/o/r/issues/1",
+            axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                // The host adds the token; the script never has it.
+                assert_eq!(headers["authorization"], "Bearer secret");
+                axum::Json(issue)
+            }),
+        )
+        .route(
+            "/repos/o/r/issues/1/comments",
+            axum::routing::get(|| async { axum::Json(comments) }),
+        );
+    let mut api = http::Server::start(api).await;
+    let origin = url::Url::parse(&api.url)
+        .unwrap()
+        .origin()
+        .ascii_serialization();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("github.js"),
+        include_str!("../wasm/guests/github.js"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("github.toml"),
+        format!(
+            r#"
+[http]
+allow = ["{origin}"]
+[[http.inject]]
+origin = "{origin}"
+header = "authorization"
+value = "Bearer secret"
+[env]
+GITHUB_API_URL = "{origin}"
+"#
+        ),
+    )
+    .unwrap();
+    let extra = format!(
+        "js_runtime = {:?}",
+        Path::new(&runtime).display().to_string()
+    );
+    let config = mcp_proxy::ProxyConfig::parse(&config(dir.path(), &extra)).unwrap();
+    let proxy = mcp_proxy::Proxy::from_config(config).await.unwrap();
+    let mut server = http::Server::start(proxy.into_router().0).await;
+    let session = http::Session::start(&server.url, TOKEN).await;
+
+    let reply = session
+        .call("sandboxed/search_issues", json!({"repo": "o/r"}))
+        .await;
+    let result = &http::success(&reply)["structuredContent"];
+    assert_eq!(result["issues"][0]["labels"], json!(["bug"]), "{reply}");
+
+    let reply = session
+        .call("sandboxed/get_issue", json!({"repo": "o/r", "number": 1}))
+        .await;
+    let result = &http::success(&reply)["structuredContent"];
+    assert_eq!(result["discussion"][0]["author"], "ghost", "{reply}");
+
+    let reply = session
+        .call("sandboxed/get_issue", json!({"repo": "o/r", "number": 2}))
+        .await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+
+    let reply = session
+        .rpc(
+            "resources/read",
+            json!({"uri": "sandboxed/github://o/r/issues/1"}),
+        )
+        .await;
+    let text = http::success(&reply)["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.starts_with("# #1 It breaks\n"), "{text}");
+
+    let reply = session
+        .rpc(
+            "prompts/get",
+            json!({"name": "sandboxed/triage", "arguments": {"repo": "o/r", "number": "1"}}),
+        )
+        .await;
+    let text = &http::success(&reply)["messages"][0]["content"]["text"];
+    assert!(text.as_str().unwrap().contains("Same"), "{reply}");
+
+    session.terminate().await;
+    server.stop().await;
+    api.stop().await;
+}
+
 #[tokio::test]
 async fn config_hot_reload_adds_a_wasm_backend() {
     let first = guest_dir(None);

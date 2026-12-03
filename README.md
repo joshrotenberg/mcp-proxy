@@ -318,6 +318,8 @@ Each `*.wasm` file is a component exporting any of the `tools`, `prompts`, and
 `mcp.tool`, `mcp.prompt`, `mcp.resource`, and `mcp.template`
 ([`wasm/js-runtime/runtime.js`](wasm/js-runtime/runtime.js) documents the API).
 Every call gets a fresh instance, so no state carries between calls.
+[`wasm/guests/github.js`](wasm/guests/github.js) is a working example that reads
+GitHub issues; [`examples/wasm.toml`](examples/wasm.toml) serves it.
 
 A guest has no network, environment, or filesystem access unless a policy file
 beside it, `<name>.toml`, grants it. Paths in it resolve against its own
@@ -346,6 +348,10 @@ UNITS = "metric"
 host = "./data"
 guest = "/data"
 ```
+
+A header or environment value can come from the proxy's own environment, with an
+optional prefix: `value = { from_env = "GITHUB_TOKEN", prefix = "Bearer " }`.
+Scripts read their `[env]` values from `mcp.env`.
 
 Outbound HTTP goes only to allowed origins, and a host name that resolves to a
 loopback, private, or link-local address is refused unless the policy sets

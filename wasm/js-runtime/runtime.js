@@ -20,9 +20,11 @@
 // mcp.cancelled(), mcp.sleep(ms), and throw mcp.notFound(msg),
 // mcp.invalidParams(msg) or mcp.internal(msg) from prompts and resources.
 // Anything else thrown becomes an internal error (or, from a tool, an error
-// result).
+// result) with the error's message; its stack is logged at debug level.
+//
+// mcp.env holds the environment variables the script's policy grants.
 import { progress, log, cancelled, sleep } from "mcp:guest/context@0.1.0";
-import { source, loadError } from "mcp:guest/script@0.1.0";
+import { source, env, loadError } from "mcp:guest/script@0.1.0";
 
 let loaded;
 
@@ -30,6 +32,7 @@ function load() {
   if (loaded) return loaded;
   const reg = { tools: new Map(), prompts: new Map(), resources: new Map(), templates: new Map() };
   const mcp = {
+    env: Object.fromEntries(env()),
     tool: (name, spec, handler) => reg.tools.set(name, { spec: spec ?? {}, handler }),
     prompt: (name, spec, handler) => reg.prompts.set(name, { spec: spec ?? {}, handler }),
     resource: (uri, spec, handler) => reg.resources.set(uri, { spec: spec ?? {}, handler }),
@@ -58,13 +61,20 @@ function describe(e) {
   return String(e);
 }
 
+// What the client sees of a thrown value: no stack.
+function message(e) {
+  if (!(e instanceof Error)) return describe(e);
+  if (e.stack) log("debug", describe(e));
+  return e.name === "Error" ? e.message : String(e);
+}
+
 const text = (val) => ({ tag: "text", val: String(val) });
 
 function asError(e) {
   if (e && typeof e === "object" && ["not-found", "invalid-params", "internal"].includes(e.tag)) {
     return { tag: e.tag, val: String(e.val) };
   }
-  return { tag: "internal", val: describe(e) };
+  return { tag: "internal", val: message(e) };
 }
 
 function lookup(map, key, kind) {
@@ -101,7 +111,7 @@ export const tools = {
     try {
       value = await entry.handler(JSON.parse(args));
     } catch (e) {
-      throw describe(e);
+      throw message(e);
     }
     if (typeof value === "string") return { content: [text(value)], isError: false };
     const json = JSON.stringify(value ?? null);
