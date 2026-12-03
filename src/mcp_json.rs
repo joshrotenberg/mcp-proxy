@@ -104,6 +104,7 @@ fn server_to_backend(name: String, server: McpJsonServer) -> Result<BackendConfi
         args: server.args,
         url,
         env: server.env,
+        wasm: None,
         bearer_token: None,
         headers: std::collections::HashMap::new(),
         forward_auth: false,

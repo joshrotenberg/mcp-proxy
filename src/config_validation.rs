@@ -336,6 +336,23 @@ pub(crate) fn validate(config: &ProxyConfig) -> Result<()> {
                 };
                 endpoint(url, schemes, "backend.url")?;
             }
+            TransportType::Wasm => {
+                let wasm = backend.wasm.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "backend '{}': wasm transport requires a [backends.wasm] table",
+                        backend.name
+                    )
+                })?;
+                ensure!(
+                    !wasm.dir.as_os_str().is_empty(),
+                    "backend.wasm.dir must not be empty"
+                );
+                ensure!(
+                    wasm.memory_mb > 0,
+                    "backend.wasm.memory_mb must be positive"
+                );
+                ensure!(wasm.cpu_ms > 0, "backend.wasm.cpu_ms must be positive");
+            }
         }
         // Check every list, including filters hidden by canary/failover policy.
         for patterns in [

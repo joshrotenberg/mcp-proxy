@@ -113,6 +113,7 @@ fn print_config_summary(config: &ProxyConfig) -> Result<()> {
             mcp_proxy::config::TransportType::Stdio => "stdio",
             mcp_proxy::config::TransportType::Http => "http",
             mcp_proxy::config::TransportType::Websocket => "websocket",
+            mcp_proxy::config::TransportType::Wasm => "wasm",
         };
 
         let mut features = Vec::new();

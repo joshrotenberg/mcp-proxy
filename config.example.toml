@@ -85,6 +85,21 @@ url = "http://mcp-server:8080"
 # # url = "wss://mcp.example.com/ws"
 # # bearer_token = "${WS_TOKEN}"
 
+# --- WebAssembly backend (requires the `wasm` feature) ---
+# Each *.wasm component and *.js script in `dir` is a sandboxed guest. A
+# guest gets no network, environment, or files unless `<name>.toml` beside it
+# grants them. See the README section "WebAssembly backends".
+
+# [[backends]]
+# name = "sandboxed"
+# transport = "wasm"
+# [backends.wasm]
+# dir = "./wasm-tools"
+# js_runtime = "./wasm/js-runtime/runtime.wasm"  # needed only for *.js
+# watch = true
+# memory_mb = 64
+# cpu_ms = 5000
+
 # =============================================================================
 # Per-Backend Middleware
 # =============================================================================

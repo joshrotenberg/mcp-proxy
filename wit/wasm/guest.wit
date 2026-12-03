@@ -1,0 +1,215 @@
+package mcp:guest@0.1.0;
+
+/// Shared types. Schemas, arguments and structured output are JSON text so
+/// guests in any language can use their own JSON library.
+interface types {
+  type json = string;
+
+  record tool-annotations {
+    read-only: option<bool>,
+    destructive: option<bool>,
+    idempotent: option<bool>,
+    open-world: option<bool>,
+  }
+
+  record tool {
+    name: string,
+    title: option<string>,
+    description: option<string>,
+    input-schema: json,
+    output-schema: option<json>,
+    annotations: option<tool-annotations>,
+  }
+
+  record binary {
+    data: list<u8>,
+    mime-type: string,
+  }
+
+  record resource-link {
+    uri: string,
+    name: string,
+    description: option<string>,
+    mime-type: option<string>,
+  }
+
+  /// One resource's contents.
+  record contents {
+    uri: string,
+    mime-type: option<string>,
+    body: body,
+  }
+
+  variant body {
+    text(string),
+    blob(list<u8>),
+  }
+
+  variant content {
+    text(string),
+    image(binary),
+    audio(binary),
+    link(resource-link),
+    embedded(contents),
+  }
+
+  record tool-result {
+    content: list<content>,
+    /// Must match the tool's output schema, if it has one.
+    structured: option<json>,
+    /// A failure the model should see. Use `err` from `call-tool` for the
+    /// same with only a message.
+    is-error: bool,
+  }
+
+  record prompt-argument {
+    name: string,
+    description: option<string>,
+    required: bool,
+  }
+
+  record prompt {
+    name: string,
+    title: option<string>,
+    description: option<string>,
+    arguments: list<prompt-argument>,
+  }
+
+  enum role { user, assistant }
+
+  record prompt-message {
+    role: role,
+    content: content,
+  }
+
+  record prompt-result {
+    description: option<string>,
+    messages: list<prompt-message>,
+  }
+
+  record %resource {
+    uri: string,
+    name: string,
+    title: option<string>,
+    description: option<string>,
+    mime-type: option<string>,
+  }
+
+  record resource-template {
+    /// RFC 6570 level 1 template, e.g. `notes://{id}`.
+    uri-template: string,
+    name: string,
+    title: option<string>,
+    description: option<string>,
+    mime-type: option<string>,
+  }
+
+  enum log-level { debug, info, notice, warning, error, critical, alert, emergency }
+}
+
+/// What the host lends a guest for one call.
+interface context {
+  use types.{log-level};
+
+  /// Send notifications/progress, if the client asked for progress.
+  progress: func(done: f64, total: option<f64>, message: option<string>);
+  /// Send a log notification, if the client asked for logs.
+  log: func(level: log-level, message: string);
+  /// True once the client cancelled this call.
+  cancelled: func() -> bool;
+  /// Pause this call. The host thread is free while it waits.
+  sleep: func(ms: u64);
+}
+
+interface errors {
+  /// Why a prompt or resource request failed. The host answers with the
+  /// JSON-RPC error tower-mcp's router uses for the same failure.
+  variant error {
+    /// The prompt, or the resource at the URI, does not exist: -32602
+    /// (for a resource, with the URI in `data`, per SEP-2164).
+    not-found(string),
+    /// An argument or template variable is missing or invalid: -32602.
+    invalid-params(string),
+    /// Anything else: -32603.
+    internal(string),
+  }
+}
+
+interface tools {
+  use types.{tool, tool-result, json};
+  list-tools: func() -> list<tool>;
+  /// `err` becomes a result with `isError: true` and that message, not a
+  /// JSON-RPC error, so the model sees it (SEP-1303).
+  call-tool: func(name: string, arguments: json) -> result<tool-result, string>;
+}
+
+interface prompts {
+  use types.{prompt, prompt-result};
+  use errors.{error};
+  list-prompts: func() -> list<prompt>;
+  get-prompt: func(name: string, arguments: list<tuple<string, string>>) -> result<prompt-result, error>;
+}
+
+interface resources {
+  use types.{%resource, resource-template, contents};
+  use errors.{error};
+  list-resources: func() -> list<%resource>;
+  list-resource-templates: func() -> list<resource-template>;
+  /// `variables` holds the matched template variables, empty for a
+  /// static resource.
+  read-resource: func(uri: string, variables: list<tuple<string, string>>) -> result<list<contents>, error>;
+}
+
+/// Imported by the prebuilt JS runtime: the script it runs comes from the
+/// host, so a `.js` file needs no build step.
+interface script {
+  /// The script's source text.
+  source: func() -> string;
+  /// The runtime reports why the script failed to load, then traps.
+  load-error: func(message: string);
+}
+
+/// A guest exports any subset of the three. The host links what is there.
+world tool-server {
+  import context;
+  export tools;
+}
+
+world prompt-server {
+  import context;
+  export prompts;
+}
+
+world resource-server {
+  import context;
+  export resources;
+}
+
+world server {
+  import context;
+  export tools;
+  export prompts;
+  export resources;
+}
+
+/// The JS guest: tools and prompts, no resources.
+world js-server {
+  import context;
+  export tools;
+  export prompts;
+}
+
+/// The prebuilt JS runtime: one component that runs any script.
+world js-runtime {
+  import context;
+  import script;
+  export tools;
+  export prompts;
+  export resources;
+}
+
+/// What the host links: everything a guest or the JS runtime may import.
+world host {
+  include server;
+  import script;
+}

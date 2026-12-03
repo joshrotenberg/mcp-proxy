@@ -418,6 +418,8 @@ pub mod telemetry;
 #[cfg(feature = "oauth")]
 pub mod token;
 pub mod validation;
+#[cfg(feature = "wasm")]
+mod wasm;
 #[cfg(feature = "websocket")]
 pub mod ws_transport;
 

@@ -1,0 +1,12 @@
+{
+  "name": "js-runtime",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "jco componentize runtime.js --wit ../../wit/wasm --world-name js-runtime --disable stdio fetch-event -o runtime.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "1.43.0",
+    "@bytecodealliance/componentize-js": "0.25.0"
+  }
+}
