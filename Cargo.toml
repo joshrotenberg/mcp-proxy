@@ -86,17 +86,17 @@ jpx-engine = { version = "0.4.0", optional = true }
 reqwest = { version = "0.13", features = ["json", "form"], optional = true }
 yaml_serde = { version = "0.10.7", optional = true }
 redis = { version = "1", features = ["tokio-comp"], optional = true }
-rusqlite = { version = "0.42", features = ["bundled"], optional = true }
-wasmtime = { version = "48", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "pooling-allocator", "cache", "anyhow", "std"], optional = true }
-wasmtime-wasi = { version = "48", optional = true }
-wasmtime-wasi-io = { version = "48", optional = true }
-wasmtime-wasi-http = { version = "48", optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+wasmtime = { version = "50", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "pooling-allocator", "cache", "anyhow", "std"], optional = true }
+wasmtime-wasi = { version = "50", optional = true }
+wasmtime-wasi-io = { version = "50", optional = true }
+wasmtime-wasi-http = { version = "50", optional = true }
 http-body-util = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 webpki-roots = { version = "1", optional = true }
 http = { version = "1", optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 
@@ -104,7 +104,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 prost = "0.14"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
 tokio = { version = "1", features = ["test-util"] }
-jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 reqwest = { version = "0.13", features = ["json"] }
 tokio-stream = "0.1"
 tower-resilience-chaos = "0.14"
