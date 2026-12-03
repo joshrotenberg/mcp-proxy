@@ -275,16 +275,16 @@ fn tool_definition_to_spec(tool: &ToolDefinition, separator: &str) -> ToolSpec {
     // Extract tags from annotations if available
     let mut tags = Vec::new();
     if let Some(annotations) = &tool.annotations {
-        if annotations.destructive_hint {
+        if annotations.is_destructive() {
             tags.push("destructive".to_string());
         }
-        if annotations.read_only_hint {
+        if annotations.is_read_only() {
             tags.push("read-only".to_string());
         }
-        if annotations.idempotent_hint {
+        if annotations.is_idempotent() {
             tags.push("idempotent".to_string());
         }
-        if annotations.open_world_hint {
+        if annotations.is_open_world() {
             tags.push("open-world".to_string());
         }
     }
@@ -1172,10 +1172,10 @@ mod tests {
             Some("Dangerous tool"),
             Some(ToolAnnotations {
                 title: None,
-                destructive_hint: true,
-                read_only_hint: false,
-                idempotent_hint: false,
-                open_world_hint: true,
+                destructive_hint: Some(true),
+                read_only_hint: Some(false),
+                idempotent_hint: Some(false),
+                open_world_hint: Some(true),
             }),
         )];
 
@@ -1212,10 +1212,10 @@ mod tests {
             Some("desc"),
             Some(ToolAnnotations {
                 title: None,
-                destructive_hint: true,
-                read_only_hint: true,
-                idempotent_hint: true,
-                open_world_hint: true,
+                destructive_hint: Some(true),
+                read_only_hint: Some(true),
+                idempotent_hint: Some(true),
+                open_world_hint: Some(true),
             }),
         );
         let spec = tool_definition_to_spec(&tool, "/");

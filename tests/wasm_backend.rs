@@ -102,14 +102,16 @@ async fn wasm_backend_serves_namespaced_tools_prompts_and_resources() {
         "{reply}"
     );
 
-    // The guest's typed not-found becomes a resource-not-found error at the
-    // backend. tower-mcp's proxy currently re-wraps every backend JSON-RPC
-    // error as -32603, so only the message carries it through.
+    // The guest's typed not-found reaches the client as resource-not-found,
+    // naming the URI the client asked for.
     let reply = session
         .rpc("resources/read", json!({"uri": "sandboxed/notes://9"}))
         .await;
-    let message = reply["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("no note 9"), "{reply}");
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert_eq!(
+        reply["error"]["data"]["uri"], "sandboxed/notes://9",
+        "{reply}"
+    );
 
     session.terminate().await;
     app.shutdown().await;

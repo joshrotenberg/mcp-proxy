@@ -2340,9 +2340,8 @@ checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
 
 [[package]]
 name = "tower-mcp"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f1bc942c311aa50229e47187fb86592c96af6a53873ebea921f6ba509fb608e"
+version = "0.30.1"
+source = "git+https://github.com/joshrotenberg/tower-mcp?rev=902fe8e#902fe8e41a7b98103d1f5d8045106f22ca156107"
 dependencies = [
  "async-trait",
  "axum",
@@ -2372,9 +2371,8 @@ dependencies = [
 
 [[package]]
 name = "tower-mcp-types"
-version = "0.27.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba8d731dfc103c852972d3ce4d61f95d2bc813f6afca4ca96c268084313e7859"
+version = "0.30.1"
+source = "git+https://github.com/joshrotenberg/tower-mcp?rev=902fe8e#902fe8e41a7b98103d1f5d8045106f22ca156107"
 dependencies = [
  "base64 0.23.1",
  "indexmap",

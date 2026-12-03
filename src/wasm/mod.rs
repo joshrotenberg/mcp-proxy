@@ -410,10 +410,10 @@ impl Guest {
         if let Some(a) = def.annotations {
             builder = builder.annotations(ToolAnnotations {
                 // Unset hints take the MCP defaults.
-                read_only_hint: a.read_only.unwrap_or(false),
-                destructive_hint: a.destructive.unwrap_or(true),
-                idempotent_hint: a.idempotent.unwrap_or(false),
-                open_world_hint: a.open_world.unwrap_or(true),
+                read_only_hint: a.read_only,
+                destructive_hint: a.destructive,
+                idempotent_hint: a.idempotent,
+                open_world_hint: a.open_world,
                 ..ToolAnnotations::default()
             });
         }
