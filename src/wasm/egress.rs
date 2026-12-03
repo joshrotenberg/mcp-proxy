@@ -136,8 +136,13 @@ static TLS: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     };
+    // Name the provider: other dependencies enable rustls's aws-lc-rs feature,
+    // and with two providers compiled in rustls panics rather than pick one.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
@@ -309,6 +314,13 @@ impl http_body::Body for TimedBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With every feature on, two rustls providers are compiled in, and
+    /// building this config without naming one panics.
+    #[test]
+    fn tls_config_builds() {
+        LazyLock::force(&TLS);
+    }
 
     fn public(s: &str) -> bool {
         is_public(s.parse().unwrap())
