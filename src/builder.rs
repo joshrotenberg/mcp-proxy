@@ -494,6 +494,7 @@ fn default_backend() -> BackendConfig {
         args: Vec::new(),
         url: None,
         env: HashMap::new(),
+        wasm: None,
         bearer_token: None,
         headers: std::collections::HashMap::new(),
         forward_auth: false,

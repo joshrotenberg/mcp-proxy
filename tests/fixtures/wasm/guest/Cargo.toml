@@ -1,0 +1,21 @@
+[package]
+name = "wasm-test-guest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63"
+serde_json = "1"
+wasi = "0.14"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# Not a member of the mcp-proxy package; built separately for wasm32-wasip2.
+[workspace]

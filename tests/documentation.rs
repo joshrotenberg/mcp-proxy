@@ -44,6 +44,9 @@ struct Snippet {
     line: usize,
     text: String,
     fragment: bool,
+    /// A wasm guest policy file, not a proxy config. The wasm module's
+    /// unit tests parse these as policies.
+    wasm_policy: bool,
 }
 fn snippets(source: &str) -> Vec<Snippet> {
     let mut found = Vec::new();
@@ -65,6 +68,7 @@ fn snippets(source: &str) -> Vec<Snippet> {
                 line: line + 1,
                 text: body.join("\n"),
                 fragment: previous == "<!-- config-fragment -->",
+                wasm_policy: previous == "<!-- wasm-policy -->",
             });
         }
         previous = text;
@@ -129,6 +133,7 @@ async fn check(label: &str, text: &str) {
             "discovery",
             "redis-cache",
             "sqlite-cache",
+            "wasm",
         ]
         .into_iter()
         .find(|feature| stderr.contains(&format!("requires the '{feature}' feature")));
@@ -141,6 +146,7 @@ async fn check(label: &str, text: &str) {
                 "discovery" => cfg!(feature = "discovery"),
                 "redis-cache" => cfg!(feature = "redis-cache"),
                 "sqlite-cache" => cfg!(feature = "sqlite-cache"),
+                "wasm" => cfg!(feature = "wasm"),
                 _ => unreachable!(),
             };
             assert!(!enabled, "{label}: enabled feature was rejected: {stderr}");
@@ -162,6 +168,10 @@ async fn documented_configs_pass_real_cli_preparation() {
         for snippet in snippets(&source) {
             let label = format!("{}:{}", file.display(), snippet.line);
             let value: toml::Value = toml::from_str(&snippet.text).expect(&label);
+            if snippet.wasm_policy {
+                assert_eq!(file, root().join("README.md"));
+                continue;
+            }
             if value.get("dependencies").is_some() {
                 assert_eq!(file, root().join("README.md"));
                 let minor_version = env!("CARGO_PKG_VERSION")

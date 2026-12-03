@@ -602,6 +602,9 @@ pub struct BackendConfig {
     pub mirror_percent: u32,
     /// Per-backend cache policy
     pub cache: Option<BackendCacheConfig>,
+    /// Settings for a `wasm` backend. Required when `transport = "wasm"`,
+    /// rejected otherwise.
+    pub wasm: Option<WasmBackendConfig>,
     /// Static bearer token for authenticating to this backend (HTTP/WebSocket).
     /// Supports `${ENV_VAR}` syntax for env var resolution.
     pub bearer_token: Option<String>,
@@ -705,6 +708,62 @@ pub enum TransportType {
     Http,
     /// WebSocket remote server.
     Websocket,
+    /// Sandboxed WebAssembly and JavaScript guests from a directory, run
+    /// in-process. Requires the `wasm` feature.
+    Wasm,
+}
+
+/// Settings for a `wasm` backend: a directory of sandboxed guests served
+/// in-process.
+///
+/// Each `*.wasm` component and `*.js` script in `dir` is one guest. A guest
+/// gets no network, environment, or filesystem access unless a `<name>.toml`
+/// policy beside it grants some. In a config loaded from a file, relative
+/// paths resolve against the file's directory.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmBackendConfig {
+    /// Directory holding the guests and their policy files.
+    pub dir: std::path::PathBuf,
+    /// Prebuilt JS runtime component that runs `*.js` scripts. Without it, a
+    /// `.js` file in `dir` fails the load.
+    pub js_runtime: Option<std::path::PathBuf>,
+    /// Reload the guests when a file in `dir` changes (default: false). A
+    /// reload that fails keeps the previous set serving.
+    #[serde(default)]
+    pub watch: bool,
+    /// Memory limit per call in MiB, for guests whose policy sets none
+    /// (default: 64).
+    #[serde(default = "default_wasm_memory_mb")]
+    pub memory_mb: usize,
+    /// CPU budget per call in milliseconds of guest execution, for guests
+    /// whose policy sets none (default: 5000). Time a guest spends waiting on
+    /// I/O does not count.
+    #[serde(default = "default_wasm_cpu_ms")]
+    pub cpu_ms: u64,
+}
+
+fn default_wasm_memory_mb() -> usize {
+    64
+}
+
+fn default_wasm_cpu_ms() -> u64 {
+    5_000
+}
+
+impl WasmBackendConfig {
+    /// Resolve relative paths against `base`, the config file's directory.
+    fn resolve(&mut self, base: &Path) {
+        // An empty `dir` is left for validation to reject.
+        if self.dir.is_relative() && !self.dir.as_os_str().is_empty() {
+            self.dir = base.join(&self.dir);
+        }
+        if let Some(runtime) = &mut self.js_runtime
+            && runtime.is_relative()
+        {
+            *runtime = base.join(&*runtime);
+        }
+    }
 }
 
 /// Per-backend request timeout.
@@ -1908,6 +1967,13 @@ impl ProxyConfig {
                 .with_context(|| format!("parsing {}", path.display()))?,
         };
 
+        let base = path.parent().unwrap_or(Path::new("."));
+        for backend in &mut config.backends {
+            if let Some(wasm) = &mut backend.wasm {
+                wasm.resolve(base);
+            }
+        }
+
         // Import backends from .mcp.json if configured
         if let Some(ref mcp_json_path) = config.proxy.import_backends {
             let mcp_path = if std::path::Path::new(mcp_json_path).is_relative() {
@@ -2155,7 +2221,12 @@ impl ProxyConfig {
         }
 
         for backend in &self.backends {
-            if !backend.headers.is_empty() && matches!(backend.transport, TransportType::Stdio) {
+            if !backend.headers.is_empty()
+                && matches!(
+                    backend.transport,
+                    TransportType::Stdio | TransportType::Wasm
+                )
+            {
                 anyhow::bail!(
                     "backend '{}': headers require HTTP or WebSocket transport",
                     backend.name
@@ -2202,6 +2273,34 @@ impl ProxyConfig {
                         );
                     }
                 }
+                TransportType::Wasm => {
+                    if !cfg!(feature = "wasm") {
+                        anyhow::bail!(
+                            "backend '{}': wasm transport requires the 'wasm' feature. \
+                             Rebuild with: cargo install mcp-proxy --features wasm",
+                            backend.name
+                        );
+                    }
+                    if backend.wasm.is_none() {
+                        anyhow::bail!(
+                            "backend '{}': wasm transport requires a [backends.wasm] table \
+                             with 'dir'",
+                            backend.name
+                        );
+                    }
+                    if backend.command.is_some() || backend.url.is_some() {
+                        anyhow::bail!(
+                            "backend '{}': wasm transport takes neither 'command' nor 'url'",
+                            backend.name
+                        );
+                    }
+                }
+            }
+            if backend.wasm.is_some() && !matches!(backend.transport, TransportType::Wasm) {
+                anyhow::bail!(
+                    "backend '{}': [backends.wasm] requires transport = \"wasm\"",
+                    backend.name
+                );
             }
 
             if let Some(cb) = &backend.circuit_breaker
@@ -2679,6 +2778,84 @@ jwks_uri = "https://issuer.example.test/keys"
         transport = "stdio"
         command = "echo"
         "#
+    }
+
+    fn wasm_config(backend: &str) -> String {
+        format!(
+            "[proxy]\nname = 'test'\n[proxy.listen]\n[[backends]]\nname = 'sandboxed'\n{backend}"
+        )
+    }
+
+    #[test]
+    fn wasm_table_requires_wasm_transport() {
+        let err = ProxyConfig::parse(&wasm_config(
+            "transport = 'stdio'\ncommand = 'echo'\n[backends.wasm]\ndir = 'guests'\n",
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires transport = \"wasm\""),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn wasm_config_defaults_and_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.toml");
+        std::fs::write(
+            &path,
+            wasm_config(
+                "transport = 'wasm'\n[backends.wasm]\ndir = 'guests'\njs_runtime = 'rt.wasm'\n",
+            ),
+        )
+        .unwrap();
+        let result = ProxyConfig::load(&path);
+        if !cfg!(feature = "wasm") {
+            let err = result.unwrap_err();
+            assert!(format!("{err:#}").contains("'wasm' feature"), "{err:#}");
+            return;
+        }
+        let config = result.unwrap();
+        let wasm = config.backends[0].wasm.as_ref().unwrap();
+        assert_eq!(wasm.dir, dir.path().join("guests"));
+        assert_eq!(
+            wasm.js_runtime.as_deref(),
+            Some(dir.path().join("rt.wasm").as_path())
+        );
+        assert!(!wasm.watch);
+        assert_eq!(wasm.memory_mb, 64);
+        assert_eq!(wasm.cpu_ms, 5_000);
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn empty_wasm_dir_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.toml");
+        std::fs::write(
+            &path,
+            wasm_config("transport = 'wasm'\n[backends.wasm]\ndir = ''\n"),
+        )
+        .unwrap();
+        let err = ProxyConfig::load(&path)
+            .and_then(|mut config| config.prepare())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("must not be empty"), "{err:#}");
+    }
+
+    #[cfg(feature = "wasm")]
+    #[test]
+    fn wasm_transport_requires_its_table_and_no_command() {
+        let err = ProxyConfig::parse(&wasm_config("transport = 'wasm'\n")).unwrap_err();
+        assert!(format!("{err:#}").contains("[backends.wasm]"), "{err:#}");
+        let err = ProxyConfig::parse(&wasm_config(
+            "transport = 'wasm'\ncommand = 'echo'\n[backends.wasm]\ndir = 'guests'\n",
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("neither 'command' nor 'url'"),
+            "{err:#}"
+        );
     }
 
     #[test]

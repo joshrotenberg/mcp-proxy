@@ -240,10 +240,10 @@ where
                                     }
                                     // Annotation-based filtering
                                     if let Some(ref annotations) = tool.annotations {
-                                        if f.hide_destructive && annotations.destructive_hint {
+                                        if f.hide_destructive && annotations.is_destructive() {
                                             return false;
                                         }
-                                        if f.read_only_only && !annotations.read_only_hint {
+                                        if f.read_only_only && !annotations.is_read_only() {
                                             return false;
                                         }
                                     } else if f.read_only_only {
@@ -602,10 +602,10 @@ mod tests {
                 icons: None,
                 annotations: Some(ToolAnnotations {
                     title: None,
-                    read_only_hint: true,
-                    destructive_hint: false,
-                    idempotent_hint: true,
-                    open_world_hint: false,
+                    read_only_hint: Some(true),
+                    destructive_hint: Some(false),
+                    idempotent_hint: Some(true),
+                    open_world_hint: Some(false),
                 }),
                 execution: None,
                 meta: None,
@@ -619,10 +619,10 @@ mod tests {
                 icons: None,
                 annotations: Some(ToolAnnotations {
                     title: None,
-                    read_only_hint: false,
-                    destructive_hint: true,
-                    idempotent_hint: false,
-                    open_world_hint: false,
+                    read_only_hint: Some(false),
+                    destructive_hint: Some(true),
+                    idempotent_hint: Some(false),
+                    open_world_hint: Some(false),
                 }),
                 execution: None,
                 meta: None,
@@ -636,10 +636,10 @@ mod tests {
                 icons: None,
                 annotations: Some(ToolAnnotations {
                     title: None,
-                    read_only_hint: false,
-                    destructive_hint: false,
-                    idempotent_hint: true,
-                    open_world_hint: false,
+                    read_only_hint: Some(false),
+                    destructive_hint: Some(false),
+                    idempotent_hint: Some(true),
+                    open_world_hint: Some(false),
                 }),
                 execution: None,
                 meta: None,

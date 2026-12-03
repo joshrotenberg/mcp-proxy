@@ -35,12 +35,20 @@ skills = []
 redis-cache = ["dep:redis"]
 sqlite-cache = ["dep:rusqlite"]
 protocol-2026-07-28 = ["tower-mcp/protocol-2026-07-28"]
+# Sandboxed WebAssembly and JavaScript backends (`transport = "wasm"`).
+# Needs Rust 1.95 (wasmtime 48 LTS), above the crate's MSRV of 1.90.
+wasm = [
+    "tower-mcp/dynamic-tools", "tower-mcp/schema-validation",
+    "dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-io", "dep:wasmtime-wasi-http",
+    "dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:rustls",
+    "dep:tokio-rustls", "dep:webpki-roots", "dep:base64",
+]
 
 [dependencies]
 sha2 = "0.11"
 uuid = { version = "1", features = ["v4"] }
-tower-mcp = { version = "0.27.0", features = ["http", "http-client", "proxy"] }
-tower-mcp-types = "0.27.0"
+tower-mcp = { version = "0.30.2", features = ["http", "http-client", "proxy"] }
+tower-mcp-types = "0.30.2"
 axum = "0.8"
 # 1.12 fixes stale HTTP/1 readiness handing a live SSE connection to another request.
 hyper = { version = "1.12", features = ["server", "client", "http1", "http2"] }
@@ -79,6 +87,18 @@ reqwest = { version = "0.13", features = ["json", "form"], optional = true }
 yaml_serde = { version = "0.10.7", optional = true }
 redis = { version = "1", features = ["tokio-comp"], optional = true }
 rusqlite = { version = "0.42", features = ["bundled"], optional = true }
+wasmtime = { version = "48", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "pooling-allocator", "cache", "anyhow", "std"], optional = true }
+wasmtime-wasi = { version = "48", optional = true }
+wasmtime-wasi-io = { version = "48", optional = true }
+wasmtime-wasi-http = { version = "48", optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
+webpki-roots = { version = "1", optional = true }
+http = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 
 [dev-dependencies]
 prost = "0.14"
@@ -88,7 +108,7 @@ jsonwebtoken = { version = "11", default-features = false, features = ["aws_lc_r
 reqwest = { version = "0.13", features = ["json"] }
 tokio-stream = "0.1"
 tower-resilience-chaos = "0.14"
-tower-mcp = { version = "0.27.0", features = ["http", "http-client", "proxy", "websocket", "dynamic-tools"] }
+tower-mcp = { version = "0.30.2", features = ["http", "http-client", "proxy", "websocket", "dynamic-tools"] }
 futures-util = "0.3"
 docker-wrapper = { version = "0.11.1", features = ["testing", "templates"] }
 tempfile = "3"

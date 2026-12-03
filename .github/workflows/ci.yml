@@ -130,26 +130,34 @@ jobs:
           if-no-files-found: ignore
 
   msrv:
-    name: MSRV (1.90, ${{ matrix.features }})
+    name: MSRV (${{ matrix.toolchain }}, ${{ matrix.features }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - features: all
-            flags: --all-features
+          # Every feature except `wasm`, which needs Rust 1.95 (wasmtime 48
+          # LTS) and is checked on its own below. Add new features here.
+          - features: all but wasm
+            toolchain: "1.90"
+            flags: --features otel,metrics,oauth,openapi,websocket,discovery,yaml,skills,redis-cache,sqlite-cache,protocol-2026-07-28
           - features: default
+            toolchain: "1.90"
             flags: ""
           - features: none
+            toolchain: "1.90"
             flags: --no-default-features
+          - features: wasm
+            toolchain: "1.95"
+            flags: --features wasm
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.90"
+          toolchain: ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-${{ matrix.features }}
+          key: msrv-${{ matrix.toolchain }}-${{ matrix.features }}
       - run: cargo check --locked --all-targets ${{ matrix.flags }}
 
   doc:

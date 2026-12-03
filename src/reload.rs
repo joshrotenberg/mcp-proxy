@@ -520,6 +520,32 @@ async fn apply_backend(
                  Rebuild with: cargo install mcp-proxy --features websocket"
             )));
         }
+        #[cfg(feature = "wasm")]
+        TransportType::Wasm => {
+            let wasm = backend
+                .wasm
+                .as_ref()
+                .ok_or_else(|| config(anyhow::anyhow!("wasm backend requires [backends.wasm]")))?;
+            let transport = crate::wasm::connect(&backend.name, wasm)
+                .await
+                .map_err(|error| (FailureClass::Spawn, error))?;
+
+            proxy
+                .replace_backend_with_layer(
+                    &backend.name,
+                    connections.wrap(transport),
+                    crate::diagnostics::DynamicAttempts::new(&backend.name),
+                )
+                .await
+                .map_err(initialize)?;
+        }
+        #[cfg(not(feature = "wasm"))]
+        TransportType::Wasm => {
+            return Err(config(anyhow::anyhow!(
+                "wasm transport requires the 'wasm' feature. \
+                 Rebuild with: cargo install mcp-proxy --features wasm"
+            )));
+        }
     }
 
     Ok(())

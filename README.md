@@ -24,7 +24,7 @@ For how mcp-proxy relates to other MCP gateways (Docker MCP Gateway, IBM Context
 
 ## What it does
 
-**Aggregates many MCP servers behind one endpoint.** Backends speaking stdio, HTTP, or WebSocket are exposed under per-backend namespaces at a single HTTP endpoint. Tools, resources, and prompts can be allow/deny filtered and aliased per backend; default or per-tool arguments can be injected into calls, and locked values enforced so clients cannot override them; composite tools fan one call out across multiple backend tools; hot reload adds new backends from config changes without a restart; and optional BM25 discovery can expose search instead of full tool lists.
+**Aggregates many MCP servers behind one endpoint.** Backends speaking stdio, HTTP, or WebSocket, and optionally sandboxed WebAssembly or JavaScript guests run in-process, are exposed under per-backend namespaces at a single HTTP endpoint. Tools, resources, and prompts can be allow/deny filtered and aliased per backend; default or per-tool arguments can be injected into calls, and locked values enforced so clients cannot override them; composite tools fan one call out across multiple backend tools; hot reload adds new backends from config changes without a restart; and optional BM25 discovery can expose search instead of full tool lists.
 
 **Contains backend failures.** Each backend gets its own resilience chain: timeouts, rate limits, concurrency caps, retries with exponential backoff and budgets, circuit breakers, request hedging, and outlier detection that temporarily ejects unhealthy backends.
 
@@ -287,6 +287,73 @@ url = "http://api-v2:8080"
 mirror_of = "api"
 mirror_percent = 10
 ```
+
+### WebAssembly backends
+
+With the `wasm` feature (off by default; it needs Rust 1.95 rather than the
+crate's 1.90), a backend can be a directory of WebAssembly components and
+JavaScript scripts that the proxy runs in-process, each in its own sandbox:
+
+```toml
+[proxy]
+name = "wasm-example"
+[proxy.listen]
+
+[[backends]]
+name = "sandboxed"
+transport = "wasm"
+
+[backends.wasm]
+dir = "./wasm-tools"
+# Runs *.js scripts; build it from wasm/js-runtime (npm run build).
+# js_runtime = "./wasm/js-runtime/runtime.wasm"
+watch = true      # reload when a file in dir changes
+memory_mb = 64    # per call, for guests whose policy sets none
+cpu_ms = 5000     # per call, for guests whose policy sets none
+```
+
+Each `*.wasm` file is a component exporting any of the `tools`, `prompts`, and
+`resources` interfaces in [`wit/wasm/guest.wit`](wit/wasm/guest.wit). Each
+`*.js` file is a script run on the shared JS runtime, registering items with
+`mcp.tool`, `mcp.prompt`, `mcp.resource`, and `mcp.template`
+([`wasm/js-runtime/runtime.js`](wasm/js-runtime/runtime.js) documents the API).
+Every call gets a fresh instance, so no state carries between calls.
+
+A guest has no network, environment, or filesystem access unless a policy file
+beside it, `<name>.toml`, grants it. Paths in it resolve against its own
+directory:
+
+<!-- wasm-policy -->
+```toml
+[limits]
+memory_mb = 32
+cpu_ms = 1000
+
+[http]
+allow = ["https://api.weather.gov"]   # scheme://host[:port]; *.example.com for subdomains
+timeout_ms = 10000
+max_response_bytes = 10485760
+
+[[http.inject]]                       # the guest never sees the value
+origin = "https://api.weather.gov"
+header = "user-agent"
+value = "mcp-proxy"
+
+[env]
+UNITS = "metric"
+
+[[dirs]]                              # read-only
+host = "./data"
+guest = "/data"
+```
+
+Outbound HTTP goes only to allowed origins, and a host name that resolves to a
+loopback, private, or link-local address is refused unless the policy sets
+`allow_private_hosts = true`. A refused request fails inside the guest, is
+logged, and is sent to the client as a `notifications/message` warning. Raw
+sockets are never available. A load that fails (a guest that does not compile,
+a bad schema, two guests serving the same name) fails startup; on a watched
+reload it is logged and the previous set keeps serving.
 
 ### Backend headers and tool discovery
 
@@ -1044,6 +1111,7 @@ Pre-built binaries and `cargo install` include the default features. If you're b
 | `redis-cache` | no | Redis response cache; explicit generations enable response sharing |
 | `sqlite-cache` | no | SQLite response cache; explicit generations enable restart reuse |
 | `protocol-2026-07-28` | no | Released MCP 2026-07-28 protocol support through tower-mcp |
+| `wasm` | no | Sandboxed WebAssembly and JavaScript backends (`transport = "wasm"`); needs Rust 1.95 |
 
 ```bash
 # Minimal build (bearer auth only, no metrics/tracing/JWT)

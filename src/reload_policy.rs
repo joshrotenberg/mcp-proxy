@@ -22,6 +22,7 @@ const CONNECTION_FIELDS: &[&str] = &[
     "env",
     "bearer_token",
     "headers",
+    "wasm",
 ];
 const RESTART: &str = "Restart required: this revision changes startup policy or a policy-bearing backend; active configuration retained";
 
@@ -136,7 +137,7 @@ pub(crate) enum BackendSource {
 pub(crate) enum FailureClass {
     /// The backend definition cannot be built (missing field or feature).
     Config,
-    /// The stdio command could not be started.
+    /// The stdio command, or a wasm backend's guests, could not be started.
     Spawn,
     /// The WebSocket connection could not be opened.
     #[cfg_attr(not(feature = "websocket"), allow(dead_code))]

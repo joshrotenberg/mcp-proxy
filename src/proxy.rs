@@ -726,6 +726,27 @@ async fn build_mcp_proxy(
                      Rebuild with: cargo install mcp-proxy --features websocket"
                 );
             }
+            #[cfg(feature = "wasm")]
+            TransportType::Wasm => {
+                let wasm = backend
+                    .wasm
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("wasm backend requires [backends.wasm]"))?;
+                let transport = crate::wasm::connect(&backend.name, wasm)
+                    .await
+                    .with_context(|| format!("loading wasm backend '{}'", backend.name))?;
+
+                builder = builder
+                    .backend(&backend.name, connections.wrap(transport))
+                    .await;
+            }
+            #[cfg(not(feature = "wasm"))]
+            TransportType::Wasm => {
+                anyhow::bail!(
+                    "wasm transport requires the 'wasm' feature. \
+                     Rebuild with: cargo install mcp-proxy --features wasm"
+                );
+            }
         }
 
         // Per-backend middleware stack (applied in order: inner -> outer).
