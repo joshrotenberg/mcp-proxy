@@ -96,7 +96,8 @@ interface types {
   }
 
   record resource-template {
-    /// RFC 6570 level 1 template, e.g. `notes://{id}`.
+    /// RFC 6570 template. `notes://{id}` matches one path segment and
+    /// `docs://{+path}` any number of them.
     uri-template: string,
     name: string,
     title: option<string>,
@@ -153,11 +154,13 @@ interface prompts {
 interface resources {
   use types.{%resource, resource-template, contents};
   use errors.{error};
+  /// Like every list function, called once when the host loads the guest.
+  /// Serve what changes between loads through a template.
   list-resources: func() -> list<%resource>;
   list-resource-templates: func() -> list<resource-template>;
-  /// `variables` holds the matched template variables, empty for a
-  /// static resource.
-  read-resource: func(uri: string, variables: list<tuple<string, string>>) -> result<list<contents>, error>;
+  /// `template` is the `uri-template` that matched and `variables` its
+  /// decoded variables. A static resource has neither.
+  read-resource: func(uri: string, template: option<string>, variables: list<tuple<string, string>>) -> result<list<contents>, error>;
 }
 
 /// Imported by the prebuilt JS runtime: the script it runs comes from the
@@ -171,7 +174,8 @@ interface script {
   load-error: func(message: string);
 }
 
-/// A guest exports any subset of the three. The host links what is there.
+/// A guest exports any subset of the three. The host links what is there. For
+/// a pair, declare a world of your own, as `wasm/guests/docs` does.
 world tool-server {
   import context;
   export tools;
@@ -192,13 +196,6 @@ world server {
   export tools;
   export prompts;
   export resources;
-}
-
-/// The JS guest: tools and prompts, no resources.
-world js-server {
-  import context;
-  export tools;
-  export prompts;
 }
 
 /// The prebuilt JS runtime: one component that runs any script.

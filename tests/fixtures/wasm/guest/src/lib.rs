@@ -206,6 +206,7 @@ impl resources::Guest for Guest {
 
     fn read_resource(
         uri: String,
+        _template: Option<String>,
         variables: Vec<(String, String)>,
     ) -> Result<Vec<Contents>, Error> {
         if uri == "notes://index" {

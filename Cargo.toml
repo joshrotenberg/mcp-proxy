@@ -41,7 +41,7 @@ wasm = [
     "tower-mcp/dynamic-tools", "tower-mcp/schema-validation",
     "dep:wasmtime", "dep:wasmtime-wasi", "dep:wasmtime-wasi-io", "dep:wasmtime-wasi-http",
     "dep:http", "dep:http-body", "dep:http-body-util", "dep:bytes", "dep:rustls",
-    "dep:tokio-rustls", "dep:webpki-roots", "dep:base64",
+    "dep:tokio-rustls", "dep:webpki-roots", "dep:base64", "dep:percent-encoding",
 ]
 
 [dependencies]
@@ -97,6 +97,7 @@ http-body = { version = "1", optional = true }
 webpki-roots = { version = "1", optional = true }
 http = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+percent-encoding = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"], optional = true }
 

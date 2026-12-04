@@ -85,6 +85,12 @@ jobs:
         if: matrix.features == 'all'
         run: |
           docker pull redis:7-alpine
+      - name: Build the Rust example guest
+        if: matrix.features == 'all'
+        run: |
+          rustup target add wasm32-wasip2
+          ./wasm/guests/docs/build.sh
+          echo "MCP_PROXY_WASM_DOCS_GUEST=$PWD/wasm/guests/docs.wasm" >> "$GITHUB_ENV"
       - run: cargo test ${{ matrix.flags }}
       - name: Run benchmarks once in test mode
         if: matrix.features == 'all'

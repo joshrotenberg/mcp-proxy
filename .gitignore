@@ -8,3 +8,4 @@ __pycache__/
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/corpus/
+/wasm/guests/docs.wasm

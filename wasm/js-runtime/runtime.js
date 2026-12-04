@@ -150,24 +150,6 @@ function contents(uri, spec, value) {
   return [{ uri, mimeType: optional(spec.mimeType), body: { tag: "text", val: String(value) } }];
 }
 
-// `{name}` matches one path segment. The host has already matched the URI
-// against the advertised templates; this finds which handler owns it.
-function matchTemplate(tmpl, uri) {
-  const names = [];
-  const pattern = tmpl
-    .split(/(\{[^}]+\})/)
-    .map((part) => {
-      const m = /^\{([^}]+)\}$/.exec(part);
-      if (!m) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      names.push(m[1]);
-      return "([^/]+)";
-    })
-    .join("");
-  const found = new RegExp(`^${pattern}$`).exec(uri);
-  if (!found) return null;
-  return Object.fromEntries(names.map((n, i) => [n, decodeURIComponent(found[i + 1])]));
-}
-
 export const resources = {
   listResources() {
     return [...load().resources].map(([uri, { spec }]) => ({
@@ -187,16 +169,13 @@ export const resources = {
       mimeType: optional(spec.mimeType),
     }));
   },
-  async readResource(uri, _variables) {
+  async readResource(uri, template, variables) {
     try {
-      const reg = load();
-      const fixed = reg.resources.get(uri);
-      if (fixed) return contents(uri, fixed.spec, await fixed.handler(uri));
-      for (const [tmpl, entry] of reg.templates) {
-        const vars = matchTemplate(tmpl, uri);
-        if (vars) return contents(uri, entry.spec, await entry.handler(uri, vars));
-      }
-      throw { tag: "not-found", val: `no resource ${uri}` };
+      const { resources, templates } = load();
+      const { spec, handler } = template
+        ? lookup(templates, template, "template")
+        : lookup(resources, uri, "resource");
+      return contents(uri, spec, await handler(uri, Object.fromEntries(variables)));
     } catch (e) {
       throw asError(e);
     }

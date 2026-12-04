@@ -2405,6 +2405,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "percent-encoding",
  "proptest",
  "prost",
  "redis",
