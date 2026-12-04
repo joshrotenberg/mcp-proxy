@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
+use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use tower_mcp::extract::{Context, RawArgs, State};
 use tower_mcp::protocol::{
@@ -552,9 +553,12 @@ impl Guest {
                 let guest = guest.clone();
                 let uri = uri.clone();
                 async move {
-                    cancellable(&ctx.clone(), guest.read_resource(uri, Vec::new(), ctx))
-                        .await
-                        .unwrap_or_else(|| Err(tower_mcp::Error::internal("cancelled")))
+                    cancellable(
+                        &ctx.clone(),
+                        guest.read_resource(uri, None, Vec::new(), ctx),
+                    )
+                    .await
+                    .unwrap_or_else(|| Err(tower_mcp::Error::internal("cancelled")))
                 }
             })
             .build()
@@ -572,14 +576,16 @@ impl Guest {
             builder = builder.mime_type(mime);
         }
         let guest = self.clone();
+        let template = def.uri_template;
         Ok(builder.try_handler_with_context(
             move |ctx: RequestContext, uri: String, vars: HashMap<String, String>| {
                 let guest = guest.clone();
+                let template = template.clone();
                 async move {
-                    let vars: BTreeMap<_, _> = vars.into_iter().collect();
+                    let vars = decode_variables(&template, vars);
                     cancellable(
                         &ctx.clone(),
-                        guest.read_resource(uri, vars.into_iter().collect(), ctx),
+                        guest.read_resource(uri, Some(template), vars.into_iter().collect(), ctx),
                     )
                     .await
                     .unwrap_or_else(|| Err(tower_mcp::Error::internal("cancelled")))
@@ -591,6 +597,7 @@ impl Guest {
     async fn read_resource(
         &self,
         uri: String,
+        template: Option<String>,
         vars: Vec<(String, String)>,
         ctx: RequestContext,
     ) -> tower_mcp::Result<ReadResourceResult> {
@@ -601,7 +608,9 @@ impl Guest {
                 .as_ref()
                 .expect("listed by a resources guest")
                 .load(&mut store, &instance)?;
-            resources.call_read_resource(&mut store, &uri, &vars).await
+            resources
+                .call_read_resource(&mut store, &uri, template.as_deref(), &vars)
+                .await
         }
         .await;
         match outcome {
@@ -635,6 +644,31 @@ fn guest_error(error: GuestError, uri: Option<&str>) -> tower_mcp::Error {
         (GuestError::Internal(message), _) => JsonRpcError::internal_error(message),
     };
     tower_mcp::Error::JsonRpc(rpc)
+}
+
+/// The variables `template` captured, percent-decoded. tower-mcp decodes the
+/// ones in a query and hands over the ones in a path as they were sent.
+fn decode_variables(template: &str, vars: HashMap<String, String>) -> BTreeMap<String, String> {
+    let in_query = |name: &str| {
+        template
+            .split('{')
+            .filter_map(|part| part.strip_prefix(['?', '&'])?.split('}').next())
+            .any(|names| names.split(',').any(|n| n == name))
+    };
+    vars.into_iter()
+        .map(|(name, value)| {
+            let decoded = if in_query(&name) {
+                None
+            } else {
+                // A value that does not decode to UTF-8 stays as it was sent.
+                percent_decode_str(&value)
+                    .decode_utf8()
+                    .ok()
+                    .map(|v| v.into_owned())
+            };
+            (name, decoded.unwrap_or(value))
+        })
+        .collect()
 }
 
 fn trapped(trap: wasmtime::Error) -> tower_mcp::Error {
@@ -908,5 +942,27 @@ impl WasmServer {
             templates: r.templates.replace_all(all.templates),
             took: started.elapsed(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_variables_are_decoded_once() {
+        let decode = |template: &str, name: &str, value: &str| {
+            let vars = HashMap::from([(name.to_string(), value.to_string())]);
+            decode_variables(template, vars).remove(name).unwrap()
+        };
+        assert_eq!(
+            decode("docs://{+path}", "path", "a%20b/c++.md"),
+            "a b/c++.md"
+        );
+        assert_eq!(decode("kv://{key}", "key", "100%25"), "100%");
+        assert_eq!(decode("kv://{key}", "key", "%ff"), "%ff");
+        // Already decoded by the router: `%25` was sent as `%2525`.
+        assert_eq!(decode("find://x{?q,limit}", "q", "%25"), "%25");
+        assert_eq!(decode("find://x?a=1{&q}", "q", "%25"), "%25");
     }
 }

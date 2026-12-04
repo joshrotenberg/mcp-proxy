@@ -9,3 +9,4 @@ mcp.template("kv://{key}", { name: "value", mimeType: "text/plain" }, (uri, { ke
   if (!(key in notes)) throw mcp.notFound(`no key ${key}`);
   return notes[key];
 });
+mcp.template("tree://{+path}", { name: "path" }, (uri, { path }) => path);

@@ -264,6 +264,10 @@ async fn wasm_backend_runs_js_scripts() {
         .rpc("resources/read", json!({"uri": "sandboxed/kv://a"}))
         .await;
     assert_eq!(http::success(&reply)["contents"][0]["text"], "first");
+    let reply = session
+        .rpc("resources/read", json!({"uri": "sandboxed/tree://a/b%20c"}))
+        .await;
+    assert_eq!(http::success(&reply)["contents"][0]["text"], "a/b c");
 
     session.terminate().await;
     server.stop().await;
@@ -378,6 +382,74 @@ GITHUB_API_URL = "{origin}"
     session.terminate().await;
     server.stop().await;
     api.stop().await;
+}
+
+/// The example guest in `wasm/guests/docs`, over a directory of its own. Runs
+/// only when `MCP_PROXY_WASM_DOCS_GUEST` names the built guest
+/// (`wasm/guests/docs/build.sh`).
+#[tokio::test]
+async fn docs_guest_searches_and_reads_a_directory() {
+    let Some(guest) = std::env::var_os("MCP_PROXY_WASM_DOCS_GUEST") else {
+        eprintln!("skipped: MCP_PROXY_WASM_DOCS_GUEST is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(guest, dir.path().join("docs.wasm")).unwrap();
+    std::fs::write(
+        dir.path().join("docs.toml"),
+        "[[dirs]]\nhost = \"library\"\nguest = \"/docs\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("secret.md"), "Needle outside").unwrap();
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(library.join("guides/c++")).unwrap();
+    std::fs::write(library.join("index.md"), "# Index\nnothing here").unwrap();
+    std::fs::write(library.join("guides/c++/set up.md"), "one\nA Needle\n").unwrap();
+    std::fs::write(library.join("image.png"), "Needle").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../secret.md", library.join("linked.md")).unwrap();
+
+    let mut app = app::App::embedded(&config(dir.path(), "")).await;
+    let session = http::Session::start(&app.url, TOKEN).await;
+    let nested = "guides/c++/set up.md";
+
+    let reply = session.call("sandboxed/list_docs", json!({})).await;
+    assert_eq!(
+        http::success(&reply)["structuredContent"]["documents"],
+        json!([nested, "index.md"])
+    );
+
+    let reply = session
+        .call("sandboxed/search_docs", json!({"query": "needle"}))
+        .await;
+    let result = http::success(&reply);
+    assert_eq!(
+        result["structuredContent"],
+        json!({"matches": [{"path": nested, "line": 2, "text": "A Needle"}], "truncated": false})
+    );
+
+    // The search links to the document by the URI the guest gives it. The
+    // proxy does not yet put the backend's prefix on links in tool results.
+    let uri = "docs://guides/c%2B%2B/set%20up.md";
+    let link = &result["content"][1];
+    assert_eq!(link["type"], "resource_link", "{reply}");
+    assert!(link["uri"].as_str().unwrap().ends_with(uri), "{reply}");
+    let reply = session
+        .rpc("resources/read", json!({"uri": format!("sandboxed/{uri}")}))
+        .await;
+    let contents = &http::success(&reply)["contents"][0];
+    assert_eq!(contents["text"], "one\nA Needle\n", "{reply}");
+    assert_eq!(contents["mimeType"], "text/markdown", "{reply}");
+
+    for path in ["../secret.md", "/secret.md", "linked.md", "missing.md"] {
+        let reply = session
+            .call("sandboxed/read_doc", json!({"path": path}))
+            .await;
+        assert_eq!(reply["result"]["isError"], true, "{path}: {reply}");
+    }
+
+    session.terminate().await;
+    app.shutdown().await;
 }
 
 #[tokio::test]
