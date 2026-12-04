@@ -1000,7 +1000,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-mcp-proxy = "0.9"
+mcp-proxy = "0.10"
 ```
 
 Inside an async function returning `anyhow::Result<()>`:
