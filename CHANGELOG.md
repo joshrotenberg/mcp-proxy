@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.10.1] - 2026-12-04
+
+### Bug Fixes
+
+- **release:** Build the Apple Silicon artifact on macos-15 ([#401](https://github.com/joshrotenberg/mcp-proxy/pull/401))
+
+
+
 ## [0.10.0] - 2026-12-04
 
 ### Features
