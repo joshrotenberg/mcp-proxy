@@ -1,0 +1,4 @@
+# What docs.wasm may do: read one directory, and nothing else.
+[[dirs]]
+host = "../../docs"
+guest = "/docs"

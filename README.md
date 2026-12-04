@@ -318,8 +318,11 @@ Each `*.wasm` file is a component exporting any of the `tools`, `prompts`, and
 `mcp.tool`, `mcp.prompt`, `mcp.resource`, and `mcp.template`
 ([`wasm/js-runtime/runtime.js`](wasm/js-runtime/runtime.js) documents the API).
 Every call gets a fresh instance, so no state carries between calls.
-[`wasm/guests/github.js`](wasm/guests/github.js) is a working example that reads
-GitHub issues; [`examples/wasm.toml`](examples/wasm.toml) serves it.
+
+[`examples/wasm.toml`](examples/wasm.toml) serves the two example guests:
+[`wasm/guests/github.js`](wasm/guests/github.js) reads GitHub issues, and
+[`wasm/guests/docs`](wasm/guests/docs/src/lib.rs), in Rust, searches a directory
+of documents once `wasm/guests/docs/build.sh` has built it.
 
 A guest has no network, environment, or filesystem access unless a policy file
 beside it, `<name>.toml`, grants it. Paths in it resolve against its own
